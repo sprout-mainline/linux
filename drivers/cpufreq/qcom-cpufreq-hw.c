@@ -20,6 +20,7 @@
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -363,6 +364,7 @@ struct qcom_cpufreq_data {
 static struct {
 	struct qcom_cpufreq_data *data;
 	const struct qcom_cpufreq_soc_data *soc_data;
+	u32 speed_bin;
 } qcom_cpufreq;
 
 static const char * const cprh_genpd_names[] = { "perf" };
@@ -580,6 +582,41 @@ static void qcom_cpufreq_hw_boost_setup(void __iomem *timer0_addr, u32 len)
  *
  * Returns: Zero for success, otherwise negative value on errors.
  */
+/**
+ * qcom_cpufreq_set_supported_hw() - Restrict the OPPs to the fused speed bin
+ * @cpu_dev:  CPU device to filter the OPP table of
+ *
+ * The OSM LUT is programmed from the OPP table on the SoCs that boot with an
+ * unprogrammed OSM, and the set of usable frequencies there depends on the
+ * speed bin fused into the part. Read the speed bin and let the OPP core drop
+ * the OPPs which this part does not support.
+ *
+ * Returns: Zero for success, otherwise negative value on errors.
+ */
+static int qcom_cpufreq_set_supported_hw(struct device *cpu_dev)
+{
+	struct platform_device *pdev = cpufreq_get_driver_data();
+	struct device *dev = &pdev->dev;
+	u32 versions, speed_bin;
+	int ret;
+
+	ret = nvmem_cell_read_variable_le_u32(dev, "speed_bin", &speed_bin);
+	if (ret == -ENOENT)
+		return 0;
+	if (ret)
+		return dev_err_probe(dev, ret, "Couldn't read the speed bin\n");
+
+	if (speed_bin >= BITS_PER_TYPE(versions))
+		return dev_err_probe(dev, -ERANGE, "Speed bin %u out of range\n",
+				     speed_bin);
+
+	versions = BIT(speed_bin);
+	qcom_cpufreq.speed_bin = speed_bin;
+	dev_dbg(dev, "speed bin %u, supported-hw mask %#x\n", speed_bin, versions);
+
+	return devm_pm_opp_set_supported_hw(cpu_dev, &versions, 1);
+}
+
 static int qcom_cpufreq_gen_params(struct device *cpu_dev,
 				   struct qcom_cpufreq_data *data,
 				   struct qcom_cpufreq_hw_params **hw_tbl,
@@ -600,6 +637,10 @@ static int qcom_cpufreq_gen_params(struct device *cpu_dev,
 	struct dev_pm_opp *genpd_opp;
 	unsigned long rate;
 	int apm_uV, acc_uV, i, gpd_opp_cnt, ret = 0;
+
+	ret = qcom_cpufreq_set_supported_hw(cpu_dev);
+	if (ret)
+		return ret;
 
 	ret = devm_pm_domain_attach_list(cpu_dev, &cprh_pd_data, &pd_list);
 	if (ret < 0)
