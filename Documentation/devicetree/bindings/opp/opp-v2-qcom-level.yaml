@@ -26,6 +26,8 @@ patternProperties:
     properties:
       opp-level: true
 
+      required-opps: true
+
       qcom,opp-fuse-level:
         description: |
           A positive value representing the fuse corner/level associated with
