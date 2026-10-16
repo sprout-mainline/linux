@@ -74,6 +74,10 @@ properties:
   power-domains:
     maxItems: 1
 
+patternProperties:
+  '^opp-table(-[a-z0-9]+)?$':
+    type: object
+
 required:
   - compatible
   - reg
