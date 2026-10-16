@@ -27,6 +27,7 @@ properties:
               - qcom,msm8996-cpr3-gfx
               - qcom,msm8996pro-cpr3-gfx
           - const: qcom,cpr3
+      - const: qcom,msm8998-cpr4-gfx
       - items:
           - enum:
               - qcom,msm8998-cprh
@@ -98,12 +99,29 @@ allOf:
             enum:
               - qcom,msm8996-cpr3-gfx
               - qcom,msm8996pro-cpr3-gfx
+              - qcom,msm8998-cpr4-gfx
     then:
       properties:
         reg:
           maxItems: 1
-        interrupts:
+    else:
+      properties:
+        reg:
+          minItems: 2
+        clocks:
           maxItems: 1
+        clock-names:
+          items:
+            - const: ref
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - qcom,msm8996-cpr3-gfx
+              - qcom,msm8996pro-cpr3-gfx
+    then:
+      properties:
         clocks:
           items:
             - description: CPR core reference clock
@@ -122,15 +140,32 @@ allOf:
             - const: cpr_init_voltage2
             - const: cpr_init_voltage3
             - const: cpr_init_voltage4
-    else:
+  - if:
       properties:
-        reg:
-          minItems: 2
+        compatible:
+          contains:
+            const: qcom,msm8998-cpr4-gfx
+    then:
+      properties:
         clocks:
-          maxItems: 1
+          items:
+            - description: CPR core reference clock
         clock-names:
           items:
-            - const: ref
+            - const: core
+        nvmem-cell-names:
+          items:
+            - const: cpr_fuse_revision
+            - const: cpr_limitation
+            - const: cpr_force_highest_corner
+            - const: cpr_init_voltage1
+            - const: cpr_init_voltage2
+            - const: cpr_init_voltage3
+            - const: cpr_init_voltage4
+            - const: cpr_offset_voltage1
+            - const: cpr_offset_voltage2
+            - const: cpr_offset_voltage3
+            - const: cpr_offset_voltage4
   - if:
       properties:
         compatible:
