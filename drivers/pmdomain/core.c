@@ -399,6 +399,10 @@ static int genpd_xlate_performance_state(struct generic_pm_domain *genpd,
 	if (!parent->set_performance_state)
 		return pstate;
 
+	/* No OPP has level 0: dropping the vote drops it on the parent too */
+	if (!pstate)
+		return 0;
+
 	return dev_pm_opp_xlate_performance_state(genpd->opp_table,
 						  parent->opp_table,
 						  pstate);
