@@ -271,48 +271,63 @@ static const unsigned long msm8998_osm_memacc[][2] = {
 };
 
 /**
- * qcom_cpufreq_osm_override() - Compute the OSM PLL override value
- * @freq: CPU frequency in Hz
- *
- * Returns: The value the OSM applies to the PLL for this frequency.
+ * struct qcom_cpufreq_osm_freq - OSM PLL override of one frequency
+ * @freq:     CPU frequency in Hz
+ * @override: OSM PLL override value
  */
-static u32 qcom_cpufreq_osm_override(unsigned long freq)
-{
-	u32 pll_lval, band;
+struct qcom_cpufreq_osm_freq {
+	unsigned long freq;
+	u32 override;
+};
 
-	pll_lval = max_t(u32, OSM_PLL_OVERRIDE_MIN_LVAL,
-			 DIV_ROUND_CLOSEST(freq, OSM_PLL_OVERRIDE_REF));
-
-	for (band = 0; band < ARRAY_SIZE(msm8998_osm_pll_bands); band++)
-		if (freq < msm8998_osm_pll_bands[band])
-			break;
-
-	return ((band + 1) << 24) | (pll_lval << 16) | pll_lval;
-}
-
-/**
- * qcom_cpufreq_osm_spare() - Compute the OSM spare value
- * @index: Frequency domain index
- * @freq:  CPU frequency in Hz
- *
- * Returns: The memory accelerator level for this frequency.
+/*
+ * Neither the L value rounding nor the band boundaries of the SDM630/SDM660
+ * override values are consistent between frequencies, so they are listed as
+ * they are.
  */
-static u32 qcom_cpufreq_osm_spare(int index, unsigned long freq)
-{
-	const unsigned long *step;
+static const struct qcom_cpufreq_osm_freq sdm660_osm_freqs[] = {
+	{  300000000, 0x01200020 },
+	{  614400000, 0x03200020 },
+	{  633600000, 0x03200020 },
+	{  787200000, 0x04200020 },
+	{  883200000, 0x04250025 },
+	{  902400000, 0x04260026 },
+	{ 1094400000, 0x052e002e },
+	{ 1113600000, 0x052e002e },
+	{ 1344000000, 0x07380038 },
+	{ 1382400000, 0x07390039 },
+	{ 1401600000, 0x073a003a },
+	{ 1516800000, 0x073f003f },
+	{ 1536000000, 0x08400040 },
+	{ 1612800000, 0x09430043 },
+	{ 1670400000, 0x08450045 },
+	{ 1728000000, 0x09480048 },
+	{ 1747200000, 0x09480048 },
+	{ 1804800000, 0x094b004b },
+	{ 1843200000, 0x094c004c },
+	{ 1881600000, 0x094e004e },
+	{ 1958400000, 0x0a510051 },
+	{ 2016000000, 0x0a540054 },
+	{ 2150400000, 0x0b590059 },
+	{ 2208000000, 0x0b5c005c },
+	{ 2380800000, 0x0c630063 },
+	{ 2457600000, 0x0c660066 },
+	{ 2515200000, 0x0d680068 },
+};
 
-	if (index >= ARRAY_SIZE(msm8998_osm_memacc))
-		return 1;
+static const unsigned long sdm630_osm_memacc[][2] = {
+	/* power cluster */
+	{ 1094400000, 1843200000 },
+	/* performance cluster */
+	{ 1344000000, 2208000000 },
+};
 
-	step = msm8998_osm_memacc[index];
-
-	if (freq >= step[1])
-		return 3;
-	if (freq >= step[0])
-		return 2;
-
-	return 1;
-}
+static const unsigned long sdm660_osm_memacc[][2] = {
+	/* power cluster */
+	{ 1113600000, 1843200000 },
+	/* performance cluster */
+	{ 1401600000, 2208000000 },
+};
 
 /**
  * struct qcom_cpufreq_soc_data - SoC specific register offsets of the OSM
@@ -327,6 +342,10 @@ static u32 qcom_cpufreq_osm_spare(int index, unsigned long freq)
  * @lut_row_size:          Lookup Table row size
  * @clk_hw_div:            Divider for "alternate" OSM clock-source
  * @uses_tz:               OSM already set-up and protected by TrustZone
+ * @osm_freqs:             OSM PLL programming per frequency, computed if NULL
+ * @num_osm_freqs:         Number of entries in @osm_freqs
+ * @osm_memacc:            Frequencies at which each domain steps up MEM-ACC
+ * @num_osm_memacc:        Number of entries in @osm_memacc
  * @setup_regs:            Register offsets for OSM setup
  */
 
@@ -346,7 +365,11 @@ struct qcom_cpufreq_soc_data {
 	u8 lut_row_size;
 	u8 clk_hw_div;
 	bool uses_tz;
-	const struct qcom_cpufreq_soc_setup_data setup_regs;
+	const struct qcom_cpufreq_osm_freq *osm_freqs;
+	u8 num_osm_freqs;
+	const unsigned long (*osm_memacc)[2];
+	u8 num_osm_memacc;
+	const struct qcom_cpufreq_soc_setup_data *setup_regs;
 	const struct qcom_cpufreq_soc_acd_data acd_data;
 };
 
@@ -377,6 +400,68 @@ static struct {
 static const char * const cprh_genpd_names[] = { "perf" };
 static unsigned long cpu_hw_rate, xo_rate;
 static bool icc_scaling_enabled;
+
+/**
+ * qcom_cpufreq_osm_pll() - Get the OSM PLL override of a frequency
+ * @freq:     CPU frequency in Hz
+ * @override: Returns the value the OSM applies to the PLL for this frequency
+ *
+ * Returns: Zero for success, -EINVAL if the frequency is not supported.
+ */
+static int qcom_cpufreq_osm_pll(unsigned long freq, u32 *override)
+{
+	const struct qcom_cpufreq_soc_data *soc_data = qcom_cpufreq.soc_data;
+	u32 pll_lval, band;
+	int i;
+
+	if (soc_data->osm_freqs) {
+		for (i = 0; i < soc_data->num_osm_freqs; i++) {
+			if (soc_data->osm_freqs[i].freq != freq)
+				continue;
+
+			*override = soc_data->osm_freqs[i].override;
+			return 0;
+		}
+
+		return -EINVAL;
+	}
+
+	pll_lval = max_t(u32, OSM_PLL_OVERRIDE_MIN_LVAL,
+			 DIV_ROUND_CLOSEST(freq, OSM_PLL_OVERRIDE_REF));
+
+	for (band = 0; band < ARRAY_SIZE(msm8998_osm_pll_bands); band++)
+		if (freq < msm8998_osm_pll_bands[band])
+			break;
+
+	*override = ((band + 1) << 24) | (pll_lval << 16) | pll_lval;
+
+	return 0;
+}
+
+/**
+ * qcom_cpufreq_osm_spare() - Compute the OSM spare value
+ * @index: Frequency domain index
+ * @freq:  CPU frequency in Hz
+ *
+ * Returns: The memory accelerator level for this frequency.
+ */
+static u32 qcom_cpufreq_osm_spare(int index, unsigned long freq)
+{
+	const struct qcom_cpufreq_soc_data *soc_data = qcom_cpufreq.soc_data;
+	const unsigned long *step;
+
+	if (index >= soc_data->num_osm_memacc)
+		return 1;
+
+	step = soc_data->osm_memacc[index];
+
+	if (freq >= step[1])
+		return 3;
+	if (freq >= step[0])
+		return 2;
+
+	return 1;
+}
 
 /**
  * qcom_cpufreq_set_bw() - Set interconnect bandwidth
@@ -737,7 +822,13 @@ static int qcom_cpufreq_gen_params(struct device *cpu_dev,
 		if (IS_ERR(genpd_opp))
 			break;
 
-		entry->override_val = qcom_cpufreq_osm_override(rate);
+		ret = qcom_cpufreq_osm_pll(rate, &entry->override_val);
+		if (ret) {
+			dev_pm_opp_put(genpd_opp);
+			return dev_err_probe(dev, ret, "No OSM PLL setting for %lu Hz\n",
+					     rate);
+		}
+
 		entry->spare_val = qcom_cpufreq_osm_spare(index, rate);
 
 		/* Get voltage in microvolts, then convert to millivolts */
@@ -885,11 +976,14 @@ static int qcom_cpufreq_hw_acd_init(struct device *cpu_dev,
 
 	snprintf(acd_resname, sizeof(acd_resname), "osm-acd%d", index);
 
-	acd_base = devm_platform_ioremap_resource_byname(pdev, acd_resname);
-	if (IS_ERR(acd_base)) {
+	if (!platform_get_resource_byname(pdev, IORESOURCE_MEM, acd_resname)) {
 		dev_vdbg(cpu_dev, "Skipping ACD initialization.\n");
 		return 0;
 	}
+
+	acd_base = devm_platform_ioremap_resource_byname(pdev, acd_resname);
+	if (IS_ERR(acd_base))
+		return PTR_ERR(acd_base);
 
 	writel(aregs->tl_delay_val, acd_base + aregs->tl_delay_reg);
 	writel(aregs->acd_ctrl_val, acd_base + aregs->acd_ctrl_reg);
@@ -963,7 +1057,7 @@ static int qcom_cpufreq_hw_write_lut(struct device *cpu_dev,
 	struct platform_device *pdev = cpufreq_get_driver_data();
 	struct qcom_cpufreq_data *ddata = policy->driver_data;
 	const struct qcom_cpufreq_soc_data *sdata = qcom_cpufreq.soc_data;
-	const struct qcom_cpufreq_soc_setup_data *sregs = &sdata->setup_regs;
+	const struct qcom_cpufreq_soc_setup_data *sregs = sdata->setup_regs;
 	struct qcom_cpufreq_hw_params *hw_tbl;
 	struct resource *osm_rsrc;
 	char osm_resname[] = "osm-domainX";
@@ -1048,10 +1142,18 @@ static int qcom_cpufreq_hw_write_lut(struct device *cpu_dev,
 		acc_idx++;
 	}
 
-	/* Sanity check: we *must* have two mem-acc crossovers (four values) */
-	if (acc_idx < SEQ_MEM_ACC_MAX_LEVELS - 1) {
-		dev_err(&pdev->dev, "Only found %i / 4 mem-acc crossover values", acc_idx + 1);
+	if (acc_idx < 2) {
+		dev_err(&pdev->dev, "No mem-acc crossover found\n");
 		return -EINVAL;
+	}
+
+	/*
+	 * Some speed bins never reach MEM-ACC level 3. Program the second
+	 * pair the way the vendor driver does in that case.
+	 */
+	if (acc_idx < SEQ_MEM_ACC_MAX_LEVELS) {
+		acc_val[2] = 0;
+		acc_val[3] = 1;
 	}
 
 	/*
@@ -1386,6 +1488,37 @@ static const struct qcom_cpufreq_soc_data qcom_soc_data = {
 	.uses_tz = true,
 };
 
+static const struct qcom_cpufreq_soc_setup_data msm8998_osm_setup_regs = {
+	/* Physical offset for sequencer scm calls */
+	.reg_osm_sequencer = 0x300,
+
+	/* Frequency domain offsets */
+	.reg_override = 0x15c,
+	.reg_spare = 0x164,
+	.reg_cc_zero_behav = 0x0c,
+	.reg_spm_cc_hyst = 0x1c,
+	.reg_spm_cc_dcvs_dis = 0x20,
+	.reg_spm_core_ret_map = 0x24,
+	.reg_llm_freq_vote_hyst = 0x2c,
+	.reg_llm_volt_vote_hyst = 0x30,
+	.reg_llm_intf_dcvs_dis = 0x34,
+	.reg_seq1 = 0x48,
+	.reg_pdn_fsm_ctrl = 0x70,
+	.reg_cc_boost_timer = 0x74,
+	.reg_dcvs_boost_timer = 0x84,
+	.reg_ps_boost_timer = 0x94,
+	.boost_timer_reg_len = 0x4,
+	.reg_boost_sync_delay = 0xa0,
+	.reg_droop_ctrl = 0xa4,
+	.reg_droop_release_ctrl = 0xa8,
+	.reg_droop_unstall_ctrl = 0xac,
+	.reg_droop_wait_release_ctrl = 0xb0,
+	.reg_droop_timer_ctrl = 0xb8,
+	.reg_droop_sync_delay = 0xbc,
+	.reg_pll_override = 0xc0,
+	.reg_cycle_counter = 0xf00,
+};
+
 static const struct qcom_cpufreq_soc_data msm8998_soc_data = {
 	.num_freq_domains = 2,
 	.reg_enable = 0x4,
@@ -1399,36 +1532,9 @@ static const struct qcom_cpufreq_soc_data msm8998_soc_data = {
 	.lut_max_entries = LUT_MAX_ENTRIES,
 	.clk_hw_div = 1,
 	.uses_tz = false,
-	.setup_regs = {
-		/* Physical offset for sequencer scm calls */
-		.reg_osm_sequencer = 0x300,
-
-		/* Frequency domain offsets */
-		.reg_override = 0x15c,
-		.reg_spare = 0x164,
-		.reg_cc_zero_behav = 0x0c,
-		.reg_spm_cc_hyst = 0x1c,
-		.reg_spm_cc_dcvs_dis = 0x20,
-		.reg_spm_core_ret_map = 0x24,
-		.reg_llm_freq_vote_hyst = 0x2c,
-		.reg_llm_volt_vote_hyst = 0x30,
-		.reg_llm_intf_dcvs_dis = 0x34,
-		.reg_seq1 = 0x48,
-		.reg_pdn_fsm_ctrl = 0x70,
-		.reg_cc_boost_timer = 0x74,
-		.reg_dcvs_boost_timer = 0x84,
-		.reg_ps_boost_timer = 0x94,
-		.boost_timer_reg_len = 0x4,
-		.reg_boost_sync_delay = 0xa0,
-		.reg_droop_ctrl = 0xa4,
-		.reg_droop_release_ctrl = 0xa8,
-		.reg_droop_unstall_ctrl = 0xac,
-		.reg_droop_wait_release_ctrl = 0xb0,
-		.reg_droop_timer_ctrl = 0xb8,
-		.reg_droop_sync_delay = 0xbc,
-		.reg_pll_override = 0xc0,
-		.reg_cycle_counter = 0xf00,
-	},
+	.osm_memacc = msm8998_osm_memacc,
+	.num_osm_memacc = ARRAY_SIZE(msm8998_osm_memacc),
+	.setup_regs = &msm8998_osm_setup_regs,
 	.acd_data = {
 		.acd_ctrl_reg = 0x4,
 		.tl_delay_reg = 0x8,
@@ -1449,6 +1555,46 @@ static const struct qcom_cpufreq_soc_data msm8998_soc_data = {
 		.ext_intf1_val = 0x2cf9afe,
 		.auto_xfer_val = 0x15,
 	},
+};
+
+static const struct qcom_cpufreq_soc_data sdm630_soc_data = {
+	.num_freq_domains = 2,
+	.reg_enable = 0x4,
+	.reg_index = 0x150,
+	.reg_freq_lut = 0x154,
+	.reg_freq_lut_src_mask = LUT_SRC_8998,
+	.reg_volt_lut = 0x158,
+	.reg_current_vote = 0xb04,
+	.reg_perf_state = 0xf10,
+	.lut_row_size = 32,
+	.lut_max_entries = LUT_MAX_ENTRIES,
+	.clk_hw_div = 1,
+	.uses_tz = false,
+	.osm_freqs = sdm660_osm_freqs,
+	.num_osm_freqs = ARRAY_SIZE(sdm660_osm_freqs),
+	.osm_memacc = sdm630_osm_memacc,
+	.num_osm_memacc = ARRAY_SIZE(sdm630_osm_memacc),
+	.setup_regs = &msm8998_osm_setup_regs,
+};
+
+static const struct qcom_cpufreq_soc_data sdm660_soc_data = {
+	.num_freq_domains = 2,
+	.reg_enable = 0x4,
+	.reg_index = 0x150,
+	.reg_freq_lut = 0x154,
+	.reg_freq_lut_src_mask = LUT_SRC_8998,
+	.reg_volt_lut = 0x158,
+	.reg_current_vote = 0xb04,
+	.reg_perf_state = 0xf10,
+	.lut_row_size = 32,
+	.lut_max_entries = LUT_MAX_ENTRIES,
+	.clk_hw_div = 1,
+	.uses_tz = false,
+	.osm_freqs = sdm660_osm_freqs,
+	.num_osm_freqs = ARRAY_SIZE(sdm660_osm_freqs),
+	.osm_memacc = sdm660_osm_memacc,
+	.num_osm_memacc = ARRAY_SIZE(sdm660_osm_memacc),
+	.setup_regs = &msm8998_osm_setup_regs,
 };
 
 static const struct qcom_cpufreq_soc_data epss_soc_data = {
@@ -1484,6 +1630,8 @@ static const struct of_device_id qcom_cpufreq_hw_match[] = {
 	{ .compatible = "qcom,cpufreq-epss", .data = &epss_soc_data },
 	{ .compatible = "qcom,shikra-epss", .data = &shikra_epss_soc_data },
 	{ .compatible = "qcom,msm8998-cpufreq-hw", .data = &msm8998_soc_data },
+	{ .compatible = "qcom,sdm630-cpufreq-hw", .data = &sdm630_soc_data },
+	{ .compatible = "qcom,sdm660-cpufreq-hw", .data = &sdm660_soc_data },
 	{}
 };
 MODULE_DEVICE_TABLE(of, qcom_cpufreq_hw_match);
@@ -1603,7 +1751,7 @@ static int qcom_cpufreq_hw_osm_setup(struct device *cpu_dev,
 	if (ret)
 		return dev_err_probe(cpu_dev, ret, "Couldn't write LUT to hardware\n");
 
-	setup_regs = &qcom_cpufreq.soc_data->setup_regs;
+	setup_regs = qcom_cpufreq.soc_data->setup_regs;
 
 	/* Set OSM to XO clock ratio and use XO edge for the cycle counter */
 	val = FIELD_PREP(CYCLE_COUNTER_CLK_RATIO, OSM_XO_RATIO_VAL);
