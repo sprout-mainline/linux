@@ -465,7 +465,7 @@ static int cprh_dummy_set_performance_state(struct generic_pm_domain *domain,
 }
 
 /**
- * cpr3_adjust_quot - Adjust the closed-loop quotients
+ * cprh_adjust_quot - Adjust the closed-loop quotients
  * @ring_osc_factor:  Ring oscillator adjustment factor
  * @volt_closed_loop: Closed-loop voltage adjustment factor
  *
@@ -474,7 +474,7 @@ static int cprh_dummy_set_performance_state(struct generic_pm_domain *domain,
  *
  * Return: Adjusted quotient
  */
-static int cpr3_adjust_quot(int ring_osc_factor, int volt_closed_loop)
+static int cprh_adjust_quot(int ring_osc_factor, int volt_closed_loop)
 {
 	s64 temp = (s64)ring_osc_factor * volt_closed_loop;
 
@@ -533,7 +533,7 @@ static int cpr_fuse_corner_init(struct cpr_thread *thread)
 	return 0;
 }
 
-static void cpr3_restrict_corner(struct corner *corner, int threshold,
+static void cprh_restrict_corner(struct corner *corner, int threshold,
 				 int hysteresis, int step)
 {
 	if (threshold > corner->min_uV && threshold <= corner->max_uV) {
@@ -599,7 +599,7 @@ static int cprh_corner_adjust_opps(struct cpr_thread *thread)
 	return 0;
 }
 
-static int cpr3_ro_factor(const struct cpr_thread_desc *tdesc,
+static int cprh_ro_factor(const struct cpr_thread_desc *tdesc,
 			  unsigned int fnum, unsigned int ro)
 {
 	int sf_idx = tdesc->ro_scaling_factor_common ? 0 : fnum;
@@ -607,7 +607,7 @@ static int cpr3_ro_factor(const struct cpr_thread_desc *tdesc,
 	return tdesc->ro_scaling_factor[sf_idx][ro];
 }
 
-static int cpr3_interpolate(u64 f_low, int y_low, u64 f_high, int y_high,
+static int cprh_interpolate(u64 f_low, int y_low, u64 f_high, int y_high,
 			    u64 f)
 {
 	if (f_low >= f_high || y_low > y_high || f < f_low || f > f_high)
@@ -623,7 +623,7 @@ static int cpr3_interpolate(u64 f_low, int y_low, u64 f_high, int y_high,
  * use the same RO, or at the fused quotient minus the fused offset otherwise.
  * The closed-loop adjustment of each end is the one of its own fuse corner.
  */
-static int cpr3_fuse_corner_quots(struct cpr_thread *thread,
+static int cprh_fuse_corner_quots(struct cpr_thread *thread,
 				  int *quot_low, int *quot_high)
 {
 	const struct cpr_thread_desc *tdesc = thread->desc;
@@ -632,9 +632,9 @@ static int cpr3_fuse_corner_quots(struct cpr_thread *thread,
 	int i, ro_fac, ret;
 	u32 offset;
 
-	ro_fac = cpr3_ro_factor(tdesc, 0, fuse[0].ring_osc_idx);
+	ro_fac = cprh_ro_factor(tdesc, 0, fuse[0].ring_osc_idx);
 	quot_low[0] = fuse[0].quot +
-		cpr3_adjust_quot(ro_fac,
+		cprh_adjust_quot(ro_fac,
 				 tdesc->fuse_corner_data[0].volt_cloop_adjust);
 	quot_high[0] = quot_low[0];
 
@@ -660,14 +660,14 @@ static int cpr3_fuse_corner_quots(struct cpr_thread *thread,
 	}
 
 	for (i = 1; i < tdesc->num_fuse_corners; i++) {
-		ro_fac = cpr3_ro_factor(tdesc, i, fuse[i].ring_osc_idx);
-		quot_high[i] += cpr3_adjust_quot(ro_fac,
+		ro_fac = cprh_ro_factor(tdesc, i, fuse[i].ring_osc_idx);
+		quot_high[i] += cprh_adjust_quot(ro_fac,
 				tdesc->fuse_corner_data[i].volt_cloop_adjust);
 
 		if (fuse[i].ring_osc_idx == fuse[i - 1].ring_osc_idx)
 			quot_low[i] = quot_high[i - 1];
 		else
-			quot_low[i] += cpr3_adjust_quot(ro_fac,
+			quot_low[i] += cprh_adjust_quot(ro_fac,
 				tdesc->fuse_corner_data[i - 1].volt_cloop_adjust);
 
 		quot_high[i] = max(quot_high[i], quot_low[i]);
@@ -683,7 +683,7 @@ static int cpr3_fuse_corner_quots(struct cpr_thread *thread,
 }
 
 /**
- * cpr3_corner_init() - Calculate and set-up corners for the CPR HW
+ * cprh_corner_init() - Calculate and set-up corners for the CPR HW
  * @thread: Structure holding CPR thread-specific parameters
  *
  * This function calculates all the corner parameters by comparing
@@ -698,7 +698,7 @@ static int cpr3_fuse_corner_quots(struct cpr_thread *thread,
  *
  * Return: Zero for success, negative number on error
  */
-static int cpr3_corner_init(struct cpr_thread *thread)
+static int cprh_corner_init(struct cpr_thread *thread)
 {
 	struct cpr_drv *drv = thread->drv;
 	const struct cpr_desc *desc = drv->desc;
@@ -779,7 +779,7 @@ static int cpr3_corner_init(struct cpr_thread *thread)
 		return -EINVAL;
 	}
 
-	ret = cpr3_fuse_corner_quots(thread, quot_low, quot_high);
+	ret = cprh_fuse_corner_quots(thread, quot_low, quot_high);
 	if (ret)
 		return ret;
 
@@ -801,11 +801,11 @@ static int cpr3_corner_init(struct cpr_thread *thread)
 
 		if (fnum) {
 			prev_fuse = fuse - 1;
-			uV = cpr3_interpolate(prev_fuse->max_freq,
+			uV = cprh_interpolate(prev_fuse->max_freq,
 					      prev_fuse->fused_uV,
 					      fuse->max_freq, fuse->fused_uV,
 					      corner->freq);
-			quot = cpr3_interpolate(prev_fuse->max_freq,
+			quot = cprh_interpolate(prev_fuse->max_freq,
 						quot_low[fnum],
 						fuse->max_freq, quot_high[fnum],
 						corner->freq);
@@ -814,8 +814,8 @@ static int cpr3_corner_init(struct cpr_thread *thread)
 			quot = quot_high[0];
 		}
 
-		ro_fac = cpr3_ro_factor(tdesc, fnum, fuse->ring_osc_idx);
-		quot += cpr3_adjust_quot(ro_fac, cdata[i].cloop_vadj);
+		ro_fac = cprh_ro_factor(tdesc, fnum, fuse->ring_osc_idx);
+		quot += cprh_adjust_quot(ro_fac, cdata[i].cloop_vadj);
 		if (i && prev_corner->fuse_corner->ring_osc_idx ==
 			 fuse->ring_osc_idx)
 			quot = max(quot, prev_quot);
@@ -842,11 +842,11 @@ static int cpr3_corner_init(struct cpr_thread *thread)
 		 * nor the Memory Accelerator (MEM-ACC) threshold voltages.
 		 */
 		if (desc->apm_threshold)
-			cpr3_restrict_corner(corner, desc->apm_threshold,
+			cprh_restrict_corner(corner, desc->apm_threshold,
 					     desc->apm_hysteresis,
 					     drv->vreg_step);
 		if (desc->mem_acc_threshold)
-			cpr3_restrict_corner(corner, desc->mem_acc_threshold,
+			cprh_restrict_corner(corner, desc->mem_acc_threshold,
 					     0, drv->vreg_step);
 
 		/* The open-loop voltage is the ceiling */
@@ -1076,14 +1076,14 @@ static int cpr3_corner_init(struct cpr_thread *thread)
 }
 
 /**
- * cpr3_init_parameters() - Initialize CPR global parameters
+ * cprh_init_parameters() - Initialize CPR global parameters
  * @drv: Main driver structure
  *
  * Initial "integrity" checks and setup for the thread-independent parameters.
  *
  * Return: Zero for success, negative number on error
  */
-static int cpr3_init_parameters(struct cpr_drv *drv)
+static int cprh_init_parameters(struct cpr_drv *drv)
 {
 	const struct cpr_desc *desc = drv->desc;
 	struct clk *clk;
@@ -1785,7 +1785,7 @@ static int cpr_init_corners(struct device *pd_dev, struct device *cpu_dev)
 
 	thread->attached_cpu_dev = cpu_dev;
 
-	ret = cpr3_corner_init(thread);
+	ret = cprh_corner_init(thread);
 	if (ret) {
 		thread->attached_cpu_dev = NULL;
 		return dev_err_probe(drv->dev, ret,
@@ -1864,7 +1864,7 @@ static int cpr_pd_attach_dev(struct generic_pm_domain *domain,
 	return 0;
 }
 
-static int cpr3_debug_info_show(struct seq_file *s, void *unused)
+static int cprh_debug_info_show(struct seq_file *s, void *unused)
 {
 	struct cpr_thread *thread = s->private;
 	struct fuse_corner *fuse = thread->fuse_corners;
@@ -1925,13 +1925,13 @@ static int cpr3_debug_info_show(struct seq_file *s, void *unused)
 
 	return 0;
 }
-DEFINE_SHOW_ATTRIBUTE(cpr3_debug_info);
+DEFINE_SHOW_ATTRIBUTE(cprh_debug_info);
 
-static void cpr3_debugfs_init(struct cpr_drv *drv)
+static void cprh_debugfs_init(struct cpr_drv *drv)
 {
 	int i;
 
-	drv->debugfs = debugfs_create_dir("qcom_cpr3", NULL);
+	drv->debugfs = debugfs_create_dir("qcom_cprh", NULL);
 
 	for (i = 0; i < drv->desc->num_threads; i++) {
 		char buf[50];
@@ -1939,7 +1939,7 @@ static void cpr3_debugfs_init(struct cpr_drv *drv)
 		snprintf(buf, sizeof(buf), "thread%d", i);
 
 		debugfs_create_file(buf, 0444, drv->debugfs, &drv->threads[i],
-				    &cpr3_debug_info_fops);
+				    &cprh_debug_info_fops);
 	}
 }
 
@@ -2009,13 +2009,13 @@ static int cpr_thread_init(struct cpr_drv *drv, int tid)
 }
 
 /**
- * cpr3_resources_init() - Initialize resources used by this driver
+ * cprh_resources_init() - Initialize resources used by this driver
  * @pdev: Platform device
  * @drv:  Main driver structure
  *
  * Return: Zero for success, negative number on error
  */
-static int cpr3_resources_init(struct platform_device *pdev,
+static int cprh_resources_init(struct platform_device *pdev,
 			       struct cpr_drv *drv)
 {
 	const struct cpr_desc *desc = drv->desc;
@@ -2092,7 +2092,7 @@ static int cpr_probe(struct platform_device *pdev)
 
 	mutex_init(&drv->lock);
 
-	ret = cpr3_resources_init(pdev, drv);
+	ret = cprh_resources_init(pdev, drv);
 	if (ret)
 		return dev_err_probe(dev, ret, "Couldn't initialize CPR resources\n");
 
@@ -2139,7 +2139,7 @@ static int cpr_probe(struct platform_device *pdev)
 	}
 
 	/* Initialize global parameters */
-	ret = cpr3_init_parameters(drv);
+	ret = cprh_init_parameters(drv);
 	if (ret)
 		goto unreg_genpd;
 
@@ -2155,7 +2155,7 @@ static int cpr_probe(struct platform_device *pdev)
 		goto unreg_genpd;
 
 	platform_set_drvdata(pdev, drv);
-	cpr3_debugfs_init(drv);
+	cprh_debugfs_init(drv);
 
 	return 0;
 
@@ -2213,26 +2213,26 @@ static int cpr_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(cpr3_pm_ops, cpr_suspend, cpr_resume);
+static DEFINE_SIMPLE_DEV_PM_OPS(cprh_pm_ops, cpr_suspend, cpr_resume);
 
-static const struct of_device_id cpr3_match_table[] = {
+static const struct of_device_id cprh_match_table[] = {
 	{ .compatible = "qcom,msm8998-cprh", .data = &msm8998_cpr_desc },
 	{ .compatible = "qcom,sdm630-cprh", .data = &sdm630_cpr_desc },
 	{ .compatible = "qcom,sdm660-cprh", .data = &sdm660_cpr_desc },
 	{ }
 };
-MODULE_DEVICE_TABLE(of, cpr3_match_table);
+MODULE_DEVICE_TABLE(of, cprh_match_table);
 
-static struct platform_driver cpr3_driver = {
+static struct platform_driver cprh_driver = {
 	.probe		= cpr_probe,
 	.remove		= cpr_remove,
 	.driver		= {
-		.name	= "qcom-cpr3",
-		.of_match_table = cpr3_match_table,
-		.pm	= pm_sleep_ptr(&cpr3_pm_ops),
+		.name	= "qcom-cprh",
+		.of_match_table = cprh_match_table,
+		.pm	= pm_sleep_ptr(&cprh_pm_ops),
 	},
 };
-module_platform_driver(cpr3_driver)
+module_platform_driver(cprh_driver)
 
 MODULE_DESCRIPTION("Core Power Reduction Hardened (CPRh) driver");
 MODULE_LICENSE("GPL");

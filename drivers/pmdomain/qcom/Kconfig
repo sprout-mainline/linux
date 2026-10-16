@@ -33,23 +33,22 @@ config QCOM_CPR3_GFX
 	  GPU power rail on MSM8996-family SoCs. It adjusts the GFX supply
 	  voltage per performance corner based on factory fuse values.
 
-config QCOM_CPR3
-	tristate "Qualcomm Core Power Reduction (CPR v3/v4/Hardened) support"
+config QCOM_CPRH
+	tristate "Qualcomm Core Power Reduction Hardened (CPRh) support"
 	depends on (ARCH_QCOM || COMPILE_TEST) && HAS_IOMEM
+	default MSM_GCC_8998 || SDM_GCC_660
 	select QCOM_CPR_COMMON
 	select PM_OPP
-	select REGMAP
 	help
-	  Say Y here to enable support for the CPR hardware found on a broad
-	  variety of Qualcomm SoCs like MSM8996, MSM8998, SDM630, SDM660,
-	  SDM845 and others.
+	  Say Y here to enable support for the CPR-Hardened controllers of
+	  the CPU clusters on MSM8998, SDM630 and SDM660.
 
-	  This driver populates OPP tables and makes adjustments to them
-	  based on feedback from the CPR hardware. If you want to do CPU
-	  and/or GPU frequency scaling say Y here.
+	  This driver computes the CPU corner voltages from the fuses, writes
+	  them into the CPU OPP tables and hands the CPRh over to the OSM. If
+	  you want to do CPU frequency scaling on these SoCs, say Y here.
 
 	  To compile this driver as a module, choose M here: the module will
-	  be called qcom-cpr3
+	  be called cprh.
 
 config QCOM_RPMHPD
 	tristate "Qualcomm RPMh Power domain driver"
