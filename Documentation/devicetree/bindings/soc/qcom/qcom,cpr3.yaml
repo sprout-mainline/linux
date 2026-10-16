@@ -63,11 +63,11 @@ properties:
   nvmem-cells:
     description: Cells containing the fuse corners and revision data
     minItems: 6
-    maxItems: 32
+    maxItems: 34
 
   nvmem-cell-names:
     minItems: 6
-    maxItems: 32
+    maxItems: 34
 
   operating-points-v2: true
 
@@ -142,6 +142,7 @@ allOf:
           items:
             - const: cpr_speed_bin
             - const: cpr_fuse_revision
+            - const: cpr_force_highest_corner
             - const: cpr0_quotient1
             - const: cpr0_quotient2
             - const: cpr0_quotient3
@@ -162,6 +163,7 @@ allOf:
             - const: cpr1_quotient3
             - const: cpr1_quotient4
             - const: cpr1_quotient_offset2
+            - const: cpr1_quotient_offset2_msb
             - const: cpr1_quotient_offset3
             - const: cpr1_quotient_offset4
             - const: cpr1_init_voltage1
@@ -270,6 +272,7 @@ examples:
 
         nvmem-cells = <&cpr_efuse_speedbin>,
                       <&cpr_fuse_revision>,
+                      <&cpr_force_highest_corner>,
                       <&cpr_quot0_pwrcl>,
                       <&cpr_quot1_pwrcl>,
                       <&cpr_quot2_pwrcl>,
@@ -290,6 +293,7 @@ examples:
                       <&cpr_quot2_perfcl>,
                       <&cpr_quot3_perfcl>,
                       <&cpr_quot_offset1_perfcl>,
+                      <&cpr_quot_offset1_perfcl_msb>,
                       <&cpr_quot_offset2_perfcl>,
                       <&cpr_quot_offset3_perfcl>,
                       <&cpr_init_voltage0_perfcl>,
@@ -302,6 +306,7 @@ examples:
                       <&cpr_ro_sel3_perfcl>;
         nvmem-cell-names = "cpr_speed_bin",
                            "cpr_fuse_revision",
+                           "cpr_force_highest_corner",
                            "cpr0_quotient1",
                            "cpr0_quotient2",
                            "cpr0_quotient3",
@@ -322,6 +327,7 @@ examples:
                            "cpr1_quotient3",
                            "cpr1_quotient4",
                            "cpr1_quotient_offset2",
+                           "cpr1_quotient_offset2_msb",
                            "cpr1_quotient_offset3",
                            "cpr1_quotient_offset4",
                            "cpr1_init_voltage1",
