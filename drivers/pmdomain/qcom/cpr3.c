@@ -11,10 +11,8 @@
 #include <linux/debugfs.h>
 #include <linux/err.h>
 #include <linux/init.h>
-#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
-#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of_device.h>
@@ -22,11 +20,8 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
-#include <linux/regmap.h>
-#include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/string.h>
-#include <linux/workqueue.h>
 #include <soc/qcom/cpr.h>
 
 #include "cpr-common.h"
@@ -48,9 +43,6 @@
  #define CPR3_CPR_CTL_COUNT_MODE_ALL_AT_ONCE_AGE	3
 #define CPR3_CPR_CTL_COUNT_REPEAT_MASK		GENMASK(31, 9)
 
-#define CPR3_REG_CPR_STATUS			0x8
-#define CPR3_CPR_STATUS_BUSY_MASK		BIT(0)
-
 /*
  * This register is not present on controllers that support HW closed-loop
  * except CPR4 APSS controller.
@@ -64,10 +56,6 @@
 
 #define CPR3_REG_GCNT(ro)			(0xA0 + 0x4 * (ro))
 #define CPR3_REG_SENSOR_OWNER(sensor)		(0x200 + 0x4 * (sensor))
-
-#define CPR3_REG_CONT_CMD			0x800
-#define CPR3_CONT_CMD_ACK			0x1
-#define CPR3_CONT_CMD_NACK			0x0
 
 #define CPR3_REG_THRESH(thread)			(0x808 + 0x440 * (thread))
 #define CPR3_THRESH_CONS_DOWN_MASK		GENMASK(3, 0)
@@ -97,14 +85,6 @@
 #define CPR3_RESULT2_SENSOR_MIN_MASK		GENMASK(23, 16)
 #define CPR3_RESULT2_SENSOR_MAX_MASK		GENMASK(31, 24)
 
-#define CPR3_REG_IRQ_EN				0x81C
-#define CPR3_REG_IRQ_CLEAR			0x820
-#define CPR3_REG_IRQ_STATUS			0x824
-#define CPR3_IRQ_UP				BIT(3)
-#define CPR3_IRQ_MID				BIT(2)
-#define CPR3_IRQ_DOWN				BIT(1)
-#define CPR3_IRQ_ALL				(CPR3_IRQ_UP | CPR3_IRQ_MID | CPR3_IRQ_DOWN)
-
 #define CPR3_REG_TARGET_QUOT(thread, ro)	(0x840 + 0x440 * (thread) + 0x4 * (ro))
 
 /* CPR4 controller specific registers and bit definitions */
@@ -131,10 +111,6 @@
 #define CPR4_MARGIN_ADJ_PMIC_STEP_SIZE_MASK		GENMASK(16, 12)
 #define CPR4_MARGIN_ADJ_PMIC_STEP_SIZE_SHIFT		12
 
-#define CPR4_REG_CPR_MASK_THREAD(thread)		(0x80C + 0x440 * (thread))
-#define CPR4_CPR_MASK_THREAD_DISABLE_THREAD		BIT(31)
-#define CPR4_CPR_MASK_THREAD_RO_MASK4THREAD_MASK	GENMASK(15, 0)
-
 /* CPRh controller specific registers and bit definitions */
 #define __CPRH_REG_CORNER(rbase, tbase, tid, cnum) (rbase + (tbase * tid) + (0x4 * cnum))
 #define CPRH_REG_CORNER(d, t, c) __CPRH_REG_CORNER(d->reg_corner, d->reg_corner_tid, t, c)
@@ -156,12 +132,6 @@
 #define CPRH_CORNER_INIT_VOLTAGE_MAX_VALUE	255
 #define CPRH_CORNER_FLOOR_VOLTAGE_MAX_VALUE	255
 #define CPRH_CORNER_QUOT_DELTA_MAX_VALUE	511
-
-enum cpr_type {
-	CTRL_TYPE_CPR4,
-	CTRL_TYPE_CPRH,
-	CTRL_TYPE_MAX,
-};
 
 /**
  * struct cprh_vadj - speed bin specific adjustment of a corner
@@ -221,10 +191,8 @@ struct cpr_thread_desc {
 /*
  * struct cpr_desc - Driver instance-wide CPR parameters
  *
- * @cpr_type:              Type (base version) of the CPR controller
  * @num_threads:           Max. number of threads supported by this controller
  * @timer_delay_us:        Loop delay time in uS
- * @timer_updn_delay_us:   Voltage after-up/before-down delay time in uS
  * @timer_cons_up:         Wait between consecutive up requests in uS
  * @timer_cons_down:       Wait between consecutive down requests in uS
  * @up_threshold:          Generic corner up threshold
@@ -233,7 +201,7 @@ struct cpr_thread_desc {
  * @count_mode:            CPR Sensor: counting mode
  * @count_repeat:          CPR Sensor: number of times to repeat reading
  * @gcnt_us:               CPR measurement interval in uS
- * @vreg_step_fixed:       Regulator voltage per step (if vreg unusable)
+ * @vreg_step:             Regulator voltage per step
  * @vreg_step_up_limit:    Num. of steps up at once before re-measuring sensors
  * @vreg_step_down_limit:  Num. of steps dn at once before re-measuring sensors
  * @vdd_settle_time_us:    Settling timer to account for one VDD supply step
@@ -242,20 +210,13 @@ struct cpr_thread_desc {
  * @apm_threshold:         Array Power Mux (APM) voltage threshold
  * @apm_crossover:         Array Power Mux (APM) corner crossover voltage
  * @apm_hysteresis:        Hysteresis for APM V-threshold related calculations
- * @cpr_base_voltage:      Safety: Absolute minimum voltage (uV) on this CPR
- * @cpr_max_voltage:       Safety: Absolute maximum voltage (uV) on this CPR
- * @pd_throttle_val:       CPR Power Domain throttle during voltage switch
+ * @cpr_base_voltage:      Base voltage (uV) of the CPRh voltage steps
  * @threads:               Array containing "CPR Thread" specific parameters
- * @reduce_to_fuse_uV:     Reduce corner max volts (if higher) to fuse ceiling
- * @reduce_to_corner_uV:   Reduce corner max volts (if higher) to corner ceil.
- * @hw_closed_loop_en:     Enable CPR HW Closed-Loop voltage auto-adjustment
  * @reset_step_quot_loop_en: Reset the step quotient loop on every measurement
  */
 struct cpr_desc {
-	enum cpr_type		cpr_type;
 	unsigned int		num_threads;
 	unsigned int		timer_delay_us;
-	u8			timer_updn_delay_us;
 	u8			timer_cons_up;
 	u8			timer_cons_down;
 	u8			up_threshold;
@@ -264,7 +225,7 @@ struct cpr_desc {
 	u8			count_mode;
 	u8			count_repeat;
 	u8			gcnt_us;
-	u16			vreg_step_fixed;
+	u16			vreg_step;
 	u8			vreg_step_up_limit;
 	u8			vreg_step_down_limit;
 	u8			vdd_settle_time_us;
@@ -274,13 +235,8 @@ struct cpr_desc {
 	int			apm_crossover;
 	int			apm_hysteresis;
 	u32			cpr_base_voltage;
-	u32			cpr_max_voltage;
-	u32			pd_throttle_val;
 
 	const struct cpr_thread_desc **threads;
-	bool reduce_to_fuse_uV;
-	bool reduce_to_corner_uV;
-	bool hw_closed_loop_en;
 	bool reset_step_quot_loop_en;
 };
 
@@ -288,10 +244,7 @@ struct cpr_drv;
 struct cpr_thread {
 	int			num_corners;
 	int			id;
-	bool			enabled;
 	void __iomem		*base;
-	struct clk		*cpu_clk;
-	struct corner		*corner;
 	struct corner		*corners;
 	struct fuse_corner	*fuse_corners;
 	struct cpr_drv		*drv;
@@ -299,40 +252,31 @@ struct cpr_thread {
 	struct generic_pm_domain pd;
 	struct device		*attached_cpu_dev;
 	struct device		*pd_dev;
-	struct work_struct	restart_work;
-	bool			restarting;
 
 	const struct cpr_fuse	*cpr_fuses;
 	const struct cpr_thread_desc *desc;
 };
 
 struct cpr_drv {
-	int			irq;
 	unsigned int		ref_clk_khz;
 	struct device		*dev;
 	struct mutex		lock;
-	struct regulator	*vreg;
-	struct regmap		*tcsr;
 	u32			gcnt;
 	u32			speed_bin;
 	u32			fusing_rev;
 	u32			force_highest_corner;
-	u32			last_uV;
 	u32			cpr_hw_rev;
 	u32			reg_corner;
 	u32			reg_corner_tid;
 	u32			reg_ctl;
 	u32			reg_status;
-	int			fuse_level_set;
 	int			extra_corners;
 	unsigned int		vreg_step;
-	bool			enabled;
 
 	struct cpr_thread	*threads;
 	struct genpd_onecell_data cell_data;
 
 	const struct cpr_desc	*desc;
-	const struct acc_desc	*acc_desc;
 	struct dentry		*debugfs;
 };
 
@@ -377,473 +321,6 @@ cpr_masked_write(struct cpr_thread *thread, u32 offset, u32 mask, u32 value)
 	writel(val, thread->base + offset);
 }
 
-static void cpr_irq_clr(struct cpr_thread *thread)
-{
-	cpr_write(thread, CPR3_REG_IRQ_CLEAR, CPR3_IRQ_ALL);
-}
-
-static void cpr_irq_clr_nack(struct cpr_thread *thread)
-{
-	cpr_irq_clr(thread);
-	cpr_write(thread, CPR3_REG_CONT_CMD, CPR3_CONT_CMD_NACK);
-}
-
-static void cpr_irq_clr_ack(struct cpr_thread *thread)
-{
-	cpr_irq_clr(thread);
-	cpr_write(thread, CPR3_REG_CONT_CMD, CPR3_CONT_CMD_ACK);
-}
-
-static void cpr_irq_set(struct cpr_thread *thread, u32 int_bits)
-{
-	/* On CPR-hardened, interrupts are managed by and on firmware */
-	if (thread->drv->desc->cpr_type == CTRL_TYPE_CPRH)
-		return;
-
-	cpr_write(thread, CPR3_REG_IRQ_EN, int_bits);
-}
-
-/**
- * cpr_ctl_enable() - Enable CPR thread
- * @thread:     Structure holding CPR thread-specific parameters
- */
-static void cpr_ctl_enable(struct cpr_thread *thread)
-{
-	if (thread->drv->enabled && !thread->restarting) {
-		cpr_masked_write(thread, CPR3_REG_CPR_CTL,
-				 CPR3_CPR_CTL_LOOP_EN_MASK,
-				 CPR3_CPR_CTL_LOOP_EN_MASK);
-	}
-}
-
-/**
- * cpr_ctl_disable() - Disable CPR thread
- * @thread:     Structure holding CPR thread-specific parameters
- */
-static void cpr_ctl_disable(struct cpr_thread *thread)
-{
-	const struct cpr_desc *desc = thread->drv->desc;
-
-	if (desc->cpr_type != CTRL_TYPE_CPRH) {
-		cpr_irq_set(thread, 0);
-		cpr_irq_clr(thread);
-	}
-
-	cpr_masked_write(thread, CPR3_REG_CPR_CTL,
-			 CPR3_CPR_CTL_LOOP_EN_MASK, 0);
-}
-
-/**
- * cpr_ctl_is_enabled() - Check if thread is enabled
- * @thread:     Structure holding CPR thread-specific parameters
- *
- * Return: true if the CPR is enabled, false if it is disabled.
- */
-static bool cpr_ctl_is_enabled(struct cpr_thread *thread)
-{
-	u32 reg_val;
-
-	reg_val = cpr_read(thread, CPR3_REG_CPR_CTL);
-	return reg_val & CPR3_CPR_CTL_LOOP_EN_MASK;
-}
-
-/**
- * cpr_check_any_thread_busy() - Check if HW is done processing
- * @thread:     Structure holding CPR thread-specific parameters
- *
- * Return: true if the CPR is busy, false if it is ready.
- */
-static bool cpr_check_any_thread_busy(struct cpr_thread *thread)
-{
-	int i;
-
-	for (i = 0; i < thread->drv->desc->num_threads; i++)
-		if (cpr_read(thread, CPR3_REG_RESULT0(i)) &
-		    CPR3_RESULT0_BUSY_MASK)
-			return true;
-
-	return false;
-}
-
-static void cpr_restart_worker(struct work_struct *work)
-{
-	struct cpr_thread *thread = container_of(work, struct cpr_thread,
-						 restart_work);
-	struct cpr_drv *drv = thread->drv;
-	int i;
-
-	mutex_lock(&drv->lock);
-
-	thread->restarting = true;
-	cpr_ctl_disable(thread);
-	disable_irq(drv->irq);
-
-	mutex_unlock(&drv->lock);
-
-	for (i = 0; i < 20; i++) {
-		u32 cpr_status = cpr_read(thread, CPR3_REG_CPR_STATUS);
-		u32 ctl = cpr_read(thread, CPR3_REG_CPR_CTL);
-
-		if ((cpr_status & CPR3_CPR_STATUS_BUSY_MASK) &&
-		   !(ctl & CPR3_CPR_CTL_LOOP_EN_MASK))
-			break;
-
-		udelay(10);
-	}
-
-	cpr_irq_clr(thread);
-
-	for (i = 0; i < 20; i++) {
-		u32 status = cpr_read(thread, CPR3_REG_IRQ_STATUS);
-
-		if (!(status & CPR3_IRQ_ALL))
-			break;
-		udelay(10);
-	}
-
-	mutex_lock(&drv->lock);
-
-	thread->restarting = false;
-	enable_irq(drv->irq);
-	cpr_ctl_enable(thread);
-
-	mutex_unlock(&drv->lock);
-}
-
-/**
- * cpr_corner_restore() - Restore saved corner level
- * @thread: Structure holding CPR thread-specific parameters
- * @corner: Structure holding the saved corner level
- */
-static void cpr_corner_restore(struct cpr_thread *thread,
-			       struct corner *corner)
-{
-	const struct cpr_thread_desc *tdesc = thread->desc;
-	struct fuse_corner *fuse = corner->fuse_corner;
-	struct cpr_drv *drv = thread->drv;
-	u32 ro_sel = fuse->ring_osc_idx;
-
-	cpr_write(thread, CPR3_REG_GCNT(ro_sel), drv->gcnt);
-
-	cpr_write(thread, CPR3_REG_RO_MASK(tdesc->hw_tid),
-		  CPR3_RO_MASK & ~BIT(ro_sel));
-
-	cpr_write(thread, CPR3_REG_TARGET_QUOT(tdesc->hw_tid, ro_sel),
-		  fuse->quot - corner->quot_adjust);
-
-	if (drv->desc->cpr_type == CTRL_TYPE_CPR4)
-		cpr_masked_write(thread,
-				 CPR4_REG_CPR_MASK_THREAD(tdesc->hw_tid),
-				 CPR4_CPR_MASK_THREAD_DISABLE_THREAD |
-				 CPR4_CPR_MASK_THREAD_RO_MASK4THREAD_MASK, 0);
-
-	thread->corner = corner;
-	corner->last_uV = corner->uV;
-}
-
-/**
- * cpr_set_acc() - Set fuse level to the mem-acc
- * @drv: Main driver structure
- * @f:   Fuse level
- */
-static void cpr_set_acc(struct cpr_drv *drv, int f)
-{
-	const struct acc_desc *desc = drv->acc_desc;
-	const struct reg_sequence *s = desc->settings;
-	int n = desc->num_regs_per_fuse;
-
-	if (!drv->tcsr)
-		return;
-
-	if (!s || f == drv->fuse_level_set)
-		return;
-
-	regmap_multi_reg_write(drv->tcsr, s + (n * f), n);
-	drv->fuse_level_set = f;
-}
-
-/**
- * cpr_commit_state() - Set the newly requested voltage
- * @thread:     Structure holding CPR thread-specific parameters
- *
- * Return: Zero for success or negative number on errors.
- */
-static int cpr_commit_state(struct cpr_thread *thread)
-{
-	int min_uV = 0, max_uV = 0, new_uV = 0, fuse_level = 0;
-	struct cpr_drv *drv = thread->drv;
-	enum voltage_change_dir dir;
-	u32 next_irqmask = 0;
-	int ret, i;
-
-	/* On CPRhardened, control states are managed in firmware */
-	if (drv->desc->cpr_type == CTRL_TYPE_CPRH)
-		return 0;
-
-	for (i = 0; i < drv->desc->num_threads; i++) {
-		struct cpr_thread *t = &drv->threads[i];
-
-		if (!t->corner)
-			continue;
-
-		fuse_level = max(fuse_level,
-				 (int) (t->corner->fuse_corner -
-				 &t->fuse_corners[0]));
-
-		max_uV = max(max_uV, t->corner->max_uV);
-		min_uV = max(min_uV, t->corner->min_uV);
-		new_uV = max(new_uV, t->corner->last_uV);
-	}
-	dev_vdbg(drv->dev, "%s: new uV: %d, last uV: %d\n",
-		 __func__, new_uV, drv->last_uV);
-
-	/*
-	 * Safety measure: if the voltage is out of the globally allowed
-	 * range, then go out and warn the user.
-	 * This should *never* happen.
-	 */
-	if (new_uV > drv->desc->cpr_max_voltage ||
-	    new_uV < drv->desc->cpr_base_voltage) {
-		dev_warn(drv->dev, "Voltage (%u uV) out of range.", new_uV);
-		return -EINVAL;
-	}
-
-	if (new_uV == drv->last_uV || fuse_level == drv->fuse_level_set)
-		goto out;
-
-	dir = fuse_level > drv->fuse_level_set ? UP : DOWN;
-
-	if (dir == DOWN)
-		cpr_set_acc(drv, fuse_level);
-
-	dev_vdbg(drv->dev, "setting voltage: %d\n", new_uV);
-
-	ret = regulator_set_voltage(drv->vreg, new_uV, new_uV);
-	if (ret) {
-		dev_err_ratelimited(drv->dev, "failed to set voltage %d: %d\n", new_uV, ret);
-		return ret;
-	}
-
-	if (dir == UP)
-		cpr_set_acc(drv, fuse_level);
-
-	drv->last_uV = new_uV;
-out:
-	if (new_uV > min_uV)
-		next_irqmask |= CPR3_IRQ_DOWN;
-	if (new_uV < max_uV)
-		next_irqmask |= CPR3_IRQ_UP;
-
-	cpr_irq_set(thread, next_irqmask);
-
-	return 0;
-}
-
-static unsigned int cpr_get_cur_perf_state(struct cpr_thread *thread)
-{
-	return thread->corner ? thread->corner - thread->corners + 1 : 0;
-}
-
-/**
- * cpr_scale() - Calculate new voltage for the received direction
- * @thread: Structure holding CPR thread-specific parameters
- * @dir:    Enumeration for voltage change direction
- *
- * The CPR scales one by one: this function calculates the new
- * voltage to set when a voltage-UP or voltage-DOWN request comes
- * and stores it into the per-thread structure that gets passed.
- */
-static void cpr_scale(struct cpr_thread *thread, enum voltage_change_dir dir)
-{
-	struct cpr_drv *drv = thread->drv;
-	const struct cpr_thread_desc *tdesc = thread->desc;
-	u32 val, error_steps;
-	int last_uV, new_uV;
-	struct corner *corner;
-
-	if (dir != UP && dir != DOWN)
-		return;
-
-	corner = thread->corner;
-	val = cpr_read(thread, CPR3_REG_RESULT0(tdesc->hw_tid));
-	error_steps = FIELD_GET(CPR3_RESULT0_ERROR_STEPS_MASK, val);
-
-	last_uV = corner->last_uV;
-
-	if (dir == UP) {
-		if (!(val & CPR3_RESULT0_STEP_UP_MASK))
-			return;
-
-		/* Calculate new voltage */
-		new_uV = last_uV + drv->vreg_step;
-		new_uV = min(new_uV, corner->max_uV);
-
-		dev_vdbg(drv->dev, "[T%u] UP - new_uV=%d last_uV=%d p-state=%u st=%u\n",
-			 thread->id, new_uV, last_uV,
-			 cpr_get_cur_perf_state(thread), error_steps);
-	} else {
-		if (!(val & CPR3_RESULT0_STEP_DN_MASK))
-			return;
-
-		/* Calculate new voltage */
-		new_uV = last_uV - drv->vreg_step;
-		new_uV = max(new_uV, corner->min_uV);
-		dev_vdbg(drv->dev, "[T%u] DOWN - new_uV=%d last_uV=%d p-state=%u st=%u\n",
-			 thread->id, new_uV, last_uV,
-			 cpr_get_cur_perf_state(thread), error_steps);
-	}
-	corner->last_uV = new_uV;
-}
-
-/**
- * cpr_irq_handler() - Handle CPR3/CPR4 status interrupts
- * @irq: Number of the interrupt
- * @dev: Pointer to the cpr_thread structure
- *
- * Handle the interrupts coming from non-hardened CPR HW as to get
- * an ok to scale voltages immediately, or to pass error status to
- * the hardware (either success/ACK or failure/NACK).
- *
- * Return: IRQ_SUCCESS for success, IRQ_NONE if the CPR is disabled.
- */
-static irqreturn_t cpr_irq_handler(int irq, void *dev)
-{
-	struct cpr_thread *thread = dev;
-	struct cpr_drv *drv = thread->drv;
-	irqreturn_t ret = IRQ_HANDLED;
-	int i, rc;
-	enum voltage_change_dir dir = NO_CHANGE;
-	u32 val;
-
-	guard(mutex)(&drv->lock);
-
-	val = cpr_read(thread, CPR3_REG_IRQ_STATUS);
-
-	dev_vdbg(drv->dev, "IRQ_STATUS = 0x%x\n", val);
-
-	if (!cpr_ctl_is_enabled(thread)) {
-		dev_vdbg(drv->dev, "CPR is disabled\n");
-		return IRQ_NONE;
-	} else if (cpr_check_any_thread_busy(thread)) {
-		cpr_irq_clr_nack(thread);
-		dev_dbg(drv->dev, "CPR measurement is not ready\n");
-	} else {
-		/*
-		 * Following sequence of handling is as per each IRQ's
-		 * priority
-		 */
-		if (val & CPR3_IRQ_UP)
-			dir = UP;
-		else if (val & CPR3_IRQ_DOWN)
-			dir = DOWN;
-
-		if (dir != NO_CHANGE) {
-			for (i = 0; i < drv->desc->num_threads; i++) {
-				thread = &drv->threads[i];
-				cpr_scale(thread, dir);
-			}
-
-			rc = cpr_commit_state(thread);
-			if (rc)
-				cpr_irq_clr_nack(thread);
-			else
-				cpr_irq_clr_ack(thread);
-		} else if (val & CPR3_IRQ_MID) {
-			dev_dbg(drv->dev, "IRQ occurred for Mid Flag\n");
-		} else {
-			dev_warn(drv->dev, "IRQ occurred for unknown flag (%#08x)\n", val);
-			schedule_work(&thread->restart_work);
-		}
-	}
-
-	return ret;
-}
-
-static int cpr_switch(struct cpr_drv *drv)
-{
-	bool enabled = false;
-	int i, ret;
-
-	if (drv->desc->cpr_type == CTRL_TYPE_CPRH)
-		return 0;
-
-	for (i = 0; i < drv->desc->num_threads && !enabled; i++)
-		enabled = drv->threads[i].enabled;
-
-	dev_vdbg(drv->dev, "%s: enabled = %d\n", __func__, enabled);
-
-	if (enabled == drv->enabled)
-		return 0;
-
-	if (enabled) {
-		ret = regulator_enable(drv->vreg);
-		if (ret)
-			return ret;
-
-		drv->enabled = enabled;
-
-		for (i = 0; i < drv->desc->num_threads; i++)
-			if (drv->threads[i].corner)
-				break;
-
-		if (i < drv->desc->num_threads) {
-			cpr_irq_clr(&drv->threads[i]);
-
-			cpr_commit_state(&drv->threads[i]);
-			cpr_ctl_enable(&drv->threads[i]);
-		}
-	} else {
-		for (i = 0; i < drv->desc->num_threads && !enabled; i++)
-			cpr_ctl_disable(&drv->threads[i]);
-
-		drv->enabled = enabled;
-
-		ret = regulator_disable(drv->vreg);
-		if (ret < 0)
-			return ret;
-	}
-
-	return 0;
-}
-
-/**
- * cpr_enable() - Enables a CPR thread
- * @thread: Structure holding CPR thread-specific parameters
- *
- * Return: Zero for success or negative number on errors.
- */
-static int cpr_enable(struct cpr_thread *thread)
-{
-	struct cpr_drv *drv = thread->drv;
-
-	dev_dbg(drv->dev, "Enabling thread %d\n", thread->id);
-
-	guard(mutex)(&drv->lock);
-
-	thread->enabled = true;
-
-	return cpr_switch(thread->drv);
-}
-
-/**
- * cpr_disable() - Disables a CPR thread
- * @thread: Structure holding CPR thread-specific parameters
- *
- * Return: Zero for success or negative number on errors.
- */
-static int cpr_disable(struct cpr_thread *thread)
-{
-	struct cpr_drv *drv = thread->drv;
-
-	dev_dbg(drv->dev, "Disabling thread %d\n", thread->id);
-
-	guard(mutex)(&drv->lock);
-
-	thread->enabled = false;
-
-	return cpr_switch(thread->drv);
-}
-
 /**
  * cpr_configure() - Configure main HW parameters
  * @thread: Structure holding CPR thread-specific parameters
@@ -867,8 +344,7 @@ static int cpr_configure(struct cpr_thread *thread)
 	u32 val;
 	int i;
 
-	/* Disable interrupt and CPR */
-	cpr_irq_set(thread, 0);
+	/* Disable CPR */
 	cpr_write(thread, CPR3_REG_CPR_CTL, 0);
 
 	/* Init and save gcnt */
@@ -913,20 +389,7 @@ static int cpr_configure(struct cpr_thread *thread)
 	/* HW Closed-loop control */
 	cpr_masked_write(thread, CPR4_REG_MARGIN_ADJ_CTL,
 			 CPR4_MARGIN_ADJ_HW_CLOSED_LOOP_EN,
-			 desc->hw_closed_loop_en ?
-			 CPR4_MARGIN_ADJ_HW_CLOSED_LOOP_EN : 0);
-
-	/* Additional configuration for CPR4 and beyond */
-	if (desc->cpr_type < CTRL_TYPE_CPR4)
-		return 0;
-
-	/* Disable threads initially only on non-hardened CPR4 */
-	if (desc->cpr_type == CTRL_TYPE_CPR4)
-		cpr_masked_write(thread, CPR4_REG_CPR_MASK_THREAD(1),
-				 CPR4_CPR_MASK_THREAD_DISABLE_THREAD |
-				 CPR4_CPR_MASK_THREAD_RO_MASK4THREAD_MASK,
-				 CPR4_CPR_MASK_THREAD_DISABLE_THREAD |
-				 CPR4_CPR_MASK_THREAD_RO_MASK4THREAD_MASK);
+			 CPR4_MARGIN_ADJ_HW_CLOSED_LOOP_EN);
 
 	if (tdesc->hw_tid > 0)
 		cpr_masked_write(thread, CPR4_REG_MISC,
@@ -973,10 +436,6 @@ static int cpr_configure(struct cpr_thread *thread)
 				 m, desc->vdd_settle_time_us << s);
 	}
 
-	/* Additional configuration for CPR-hardened */
-	if (desc->cpr_type != CTRL_TYPE_CPRH)
-		return 0;
-
 	/* Settling timer to account for one corner-switch request */
 	if (desc->corner_settle_time_us > 0)
 		cpr_masked_write(thread, drv->reg_ctl,
@@ -1005,45 +464,6 @@ static int cprh_dummy_set_performance_state(struct generic_pm_domain *domain,
 	return 0;
 }
 
-static int cpr_set_performance_state(struct generic_pm_domain *domain,
-				     unsigned int state)
-{
-	struct cpr_thread *thread = container_of(domain, struct cpr_thread, pd);
-	struct cpr_drv *drv = thread->drv;
-	struct corner *corner, *end;
-	int ret = 0;
-
-	guard(mutex)(&drv->lock);
-
-	dev_dbg(drv->dev, "setting perf state: %u (prev state: %u thread: %u)\n",
-		state, cpr_get_cur_perf_state(thread), thread->id);
-
-	/*
-	 * Determine new corner we're going to.
-	 * Remove one since lowest performance state is 1.
-	 */
-	corner = thread->corners + state - 1;
-	end = &thread->corners[thread->num_corners - 1];
-	if (corner > end || corner < thread->corners)
-		return -EINVAL;
-
-	cpr_ctl_disable(thread);
-
-	cpr_irq_clr(thread);
-	if (thread->corner != corner)
-		cpr_corner_restore(thread, corner);
-
-	ret = cpr_commit_state(thread);
-	if (ret)
-		return ret;
-
-	cpr_ctl_enable(thread);
-
-	dev_dbg(drv->dev, "set perf state %u on thread %u\n", state, thread->id);
-
-	return ret;
-}
-
 /**
  * cpr3_adjust_quot - Adjust the closed-loop quotients
  * @ring_osc_factor:  Ring oscillator adjustment factor
@@ -1066,11 +486,8 @@ static int cpr3_adjust_quot(int ring_osc_factor, int volt_closed_loop)
  * @thread: Structure holding CPR thread-specific parameters
  *
  * This function populates the fuse corners table by reading the
- * values from the fuses, eventually adjusting them with a fixed
- * per-corner offset and doing basic checks about them being
- * supported by the regulator that is assigned to this CPR - if
- * it is available (on CPR-Hardened, there is no usable vreg, as
- * that is protected by the hypervisor).
+ * values from the fuses and adjusting them with a fixed per-corner
+ * offset.
  *
  * Return: Zero for success, negative number on error
  */
@@ -1097,16 +514,6 @@ static int cpr_fuse_corner_init(struct cpr_thread *thread)
 		if (ret)
 			return ret;
 
-		/* CPRh: no regulator access... */
-		if (drv->desc->cpr_type == CTRL_TYPE_CPRH)
-			goto skip_pvs_restrict;
-
-		/* Re-check if corner voltage range is supported by regulator */
-		ret = cpr_check_vreg_constraints(drv->dev, drv->vreg, fuse);
-		if (ret)
-			return ret;
-
-skip_pvs_restrict:
 		if (fuse->uV < prev_fuse->uV)
 			fuse->uV = prev_fuse->uV;
 		if (fuse->fused_uV < prev_fuse->fused_uV)
@@ -1285,10 +692,9 @@ static int cpr3_fuse_corner_quots(struct cpr_thread *thread,
  * program to the CPR a lookup table that describes each voltage
  * step, mapped to a performance level (or corner number).
  *
- * It also programs other essential parameters on the CPR and - if
- * we are dealing with CPR-Hardened, it will also enable the internal
- * interface between the Operating State Manager (OSM) and the CPRh
- * in order to achieve CPU DVFS.
+ * It also programs other essential parameters on the CPR and enables
+ * the internal interface between the Operating State Manager (OSM) and
+ * the CPRh in order to achieve CPU DVFS.
  *
  * Return: Zero for success, negative number on error
  */
@@ -1443,11 +849,8 @@ static int cpr3_corner_init(struct cpr_thread *thread)
 			cpr3_restrict_corner(corner, desc->mem_acc_threshold,
 					     0, drv->vreg_step);
 
-		/* Reduce the ceiling voltage if needed */
-		if (desc->reduce_to_corner_uV)
-			corner->max_uV = corner->uV;
-		else if (desc->reduce_to_fuse_uV && fuse->uV < corner->max_uV)
-			corner->max_uV = max(corner->min_uV, fuse->uV);
+		/* The open-loop voltage is the ceiling */
+		corner->max_uV = corner->uV;
 
 		corner->min_uV = max(corner->min_uV,
 				     roundup(corner->max_uV - fdata->range_uV,
@@ -1457,7 +860,6 @@ static int cpr3_corner_init(struct cpr_thread *thread)
 					     prev_corner->min_uV);
 		corner->uV = max(corner->uV, corner->min_uV);
 		corner->max_uV = max(corner->max_uV, corner->min_uV);
-		corner->last_uV = corner->uV;
 
 		prev_corner = corner;
 		dev_dbg(drv->dev, "corner %d: [%d %d %d] RO%u quot %d\n", i,
@@ -1479,10 +881,6 @@ static int cpr3_corner_init(struct cpr_thread *thread)
 			corner->freq = freq;
 		}
 	}
-
-	/* Additional setup for CPRh only */
-	if (desc->cpr_type != CTRL_TYPE_CPRH)
-		return 0;
 
 	/* If the OPPs can't be adjusted, programming the CPRh is useless */
 	ret = cprh_corner_adjust_opps(thread);
@@ -1690,11 +1088,7 @@ static int cpr3_init_parameters(struct cpr_drv *drv)
 	const struct cpr_desc *desc = drv->desc;
 	struct clk *clk;
 
-	/* On CPRh this clock is not always-on... */
-	if (desc->cpr_type == CTRL_TYPE_CPRH)
-		clk = devm_clk_get_enabled(drv->dev, NULL);
-	else
-		clk = devm_clk_get(drv->dev, NULL);
+	clk = devm_clk_get_enabled(drv->dev, NULL);
 	if (IS_ERR(clk)) {
 		dev_err(drv->dev, "Couldn't get the reference clock: %ld\n", PTR_ERR(clk));
 		return PTR_ERR(clk);
@@ -1702,9 +1096,6 @@ static int cpr3_init_parameters(struct cpr_drv *drv)
 
 	drv->ref_clk_khz = clk_get_rate(clk);
 	do_div(drv->ref_clk_khz, 1000);
-
-	if (desc->cpr_type != CTRL_TYPE_CPRH)
-		devm_clk_put(drv->dev, clk);
 
 	/*
 	 * Read the CPR version register only from CPR3 onwards:
@@ -1732,49 +1123,6 @@ static int cpr3_init_parameters(struct cpr_drv *drv)
 
 	dev_dbg(drv->dev, "up threshold = %u, down threshold = %u\n",
 		desc->up_threshold, desc->down_threshold);
-
-	return 0;
-}
-
-/**
- * cpr3_find_initial_corner() - Finds boot-up p-state and enables CPR
- * @thread: Structure holding CPR thread-specific parameters
- *
- * Differently from CPRv1, from CPRv3 onwards when we successfully find
- * the target boot-up performance state, we must refresh the HW
- * immediately to guarantee system stability and to avoid overheating
- * during the boot process, thing that would more likely happen without
- * this driver doing its job.
- *
- * Return: Zero for success, negative number on error
- */
-static int cpr3_find_initial_corner(struct cpr_thread *thread)
-{
-	struct cpr_drv *drv = thread->drv;
-	struct corner *corner;
-	int uV, idx;
-
-	idx = cpr_find_initial_corner(drv->dev, thread->cpu_clk,
-				      thread->corners,
-				      thread->num_corners);
-	if (idx < 0)
-		return idx;
-
-	cpr_ctl_disable(thread);
-
-	corner = &thread->corners[idx];
-	cpr_corner_restore(thread, corner);
-
-	uV = regulator_get_voltage(drv->vreg);
-	uV = clamp(uV, corner->min_uV, corner->max_uV);
-
-	corner->last_uV = uV;
-	if (!drv->last_uV)
-		drv->last_uV = uV;
-
-	cpr_commit_state(thread);
-	thread->enabled = true;
-	cpr_switch(drv);
 
 	return 0;
 }
@@ -1999,14 +1347,12 @@ static const struct cpr_thread_desc msm8998_thread_silver = {
 };
 
 static const struct cpr_desc msm8998_cpr_desc = {
-	.cpr_type = CTRL_TYPE_CPRH,
 	.num_threads = 2,
 	.mem_acc_threshold = 852000,
 	.apm_threshold = 800000,
 	.apm_crossover = 880000,
 	.apm_hysteresis = 0,
 	.cpr_base_voltage = 352000,
-	.cpr_max_voltage = 1200000,
 	.timer_delay_us = 5000,
 	.timer_cons_up = 0,
 	.timer_cons_down = 2,
@@ -2016,21 +1362,15 @@ static const struct cpr_desc msm8998_cpr_desc = {
 	.count_mode = CPR3_CPR_CTL_COUNT_MODE_ALL_AT_ONCE_MIN,
 	.count_repeat = 1,
 	.gcnt_us = 1,
-	.vreg_step_fixed = 4000,
+	.vreg_step = 4000,
 	.vreg_step_up_limit = 1,
 	.vreg_step_down_limit = 1,
 	.vdd_settle_time_us = 33,
 	.corner_settle_time_us = 5,
-	.reduce_to_corner_uV = true,
-	.hw_closed_loop_en = true,
 	.threads = (const struct cpr_thread_desc *[]) {
 		&msm8998_thread_silver,
 		&msm8998_thread_gold,
 	},
-};
-
-static const struct cpr_acc_desc msm8998_cpr_acc_desc = {
-	.cpr_desc = &msm8998_cpr_desc,
 };
 
 static const int sdm630_gold_scaling_factor[][CPR3_RO_COUNT] = {
@@ -2186,13 +1526,11 @@ static const struct cpr_thread_desc sdm630_thread_silver = {
 };
 
 static const struct cpr_desc sdm630_cpr_desc = {
-	.cpr_type = CTRL_TYPE_CPRH,
 	.num_threads = 2,
 	.apm_threshold = 872000,
 	.apm_crossover = 872000,
 	.apm_hysteresis = 20000,
 	.cpr_base_voltage = 400000,
-	.cpr_max_voltage = 1300000,
 	.timer_delay_us = 5000,
 	.timer_cons_up = 0,
 	.timer_cons_down = 2,
@@ -2202,22 +1540,16 @@ static const struct cpr_desc sdm630_cpr_desc = {
 	.count_mode = CPR3_CPR_CTL_COUNT_MODE_ALL_AT_ONCE_MIN,
 	.count_repeat = 14,
 	.gcnt_us = 1,
-	.vreg_step_fixed = 4000,
+	.vreg_step = 4000,
 	.vreg_step_up_limit = 1,
 	.vreg_step_down_limit = 1,
 	.vdd_settle_time_us = 33,
 	.corner_settle_time_us = 5,
-	.reduce_to_corner_uV = true,
-	.hw_closed_loop_en = true,
 	.reset_step_quot_loop_en = true,
 	.threads = (const struct cpr_thread_desc *[]) {
 		&sdm630_thread_gold,
 		&sdm630_thread_silver,
 	},
-};
-
-static const struct cpr_acc_desc sdm630_cpr_acc_desc = {
-	.cpr_desc = &sdm630_cpr_desc,
 };
 
 static const struct cpr_thread_desc sdm660_thread_gold = {
@@ -2383,13 +1715,11 @@ static const struct cpr_thread_desc sdm660_thread_silver = {
 };
 
 static const struct cpr_desc sdm660_cpr_desc = {
-	.cpr_type = CTRL_TYPE_CPRH,
 	.num_threads = 2,
 	.apm_threshold = 872000,
 	.apm_crossover = 872000,
 	.apm_hysteresis = 20000,
 	.cpr_base_voltage = 400000,
-	.cpr_max_voltage = 1300000,
 	.timer_delay_us = 5000,
 	.timer_cons_up = 0,
 	.timer_cons_down = 2,
@@ -2399,37 +1729,17 @@ static const struct cpr_desc sdm660_cpr_desc = {
 	.count_mode = CPR3_CPR_CTL_COUNT_MODE_ALL_AT_ONCE_MIN,
 	.count_repeat = 14,
 	.gcnt_us = 1,
-	.vreg_step_fixed = 4000,
+	.vreg_step = 4000,
 	.vreg_step_up_limit = 1,
 	.vreg_step_down_limit = 1,
 	.vdd_settle_time_us = 33,
 	.corner_settle_time_us = 5,
-	.reduce_to_corner_uV = true,
-	.hw_closed_loop_en = true,
 	.reset_step_quot_loop_en = true,
 	.threads = (const struct cpr_thread_desc *[]) {
 		&sdm660_thread_gold,
 		&sdm660_thread_silver,
 	},
 };
-
-static const struct cpr_acc_desc sdm660_cpr_acc_desc = {
-	.cpr_desc = &sdm660_cpr_desc,
-};
-
-static int cpr_power_off(struct generic_pm_domain *domain)
-{
-	struct cpr_thread *thread = container_of(domain, struct cpr_thread, pd);
-
-	return cpr_disable(thread);
-}
-
-static int cpr_power_on(struct generic_pm_domain *domain)
-{
-	struct cpr_thread *thread = container_of(domain, struct cpr_thread, pd);
-
-	return cpr_enable(thread);
-}
 
 static void cpr_pd_detach_dev(struct generic_pm_domain *domain,
 			      struct device *dev)
@@ -2493,8 +1803,7 @@ static int cpr_pd_attach_dev(struct generic_pm_domain *domain,
 {
 	struct cpr_thread *thread = container_of(domain, struct cpr_thread, pd);
 	struct cpr_drv *drv = thread->drv;
-	const struct acc_desc *acc_desc = drv->acc_desc;
-	int ret = 0;
+	int ret;
 
 	guard(mutex)(&drv->lock);
 
@@ -2515,25 +1824,7 @@ static int cpr_pd_attach_dev(struct generic_pm_domain *domain,
 	if (thread->pd_dev)
 		return 0;
 
-	/*
-	 * cpr_scale_voltage() requires the direction (if we are changing
-	 * to a higher or lower OPP). The first time
-	 * cpr_set_performance_state() is called, there is no previous
-	 * performance state defined. Therefore, we call
-	 * cpr_find_initial_corner() that gets the CPU clock frequency
-	 * set by the bootloader, so that we can determine the direction
-	 * the first time cpr_set_performance_state() is called.
-	 */
-	thread->cpu_clk = devm_clk_get(dev, NULL);
-	if (drv->desc->cpr_type != CTRL_TYPE_CPRH && IS_ERR(thread->cpu_clk)) {
-		ret = PTR_ERR(thread->cpu_clk);
-		if (ret != -EPROBE_DEFER)
-			dev_err(drv->dev, "could not get cpu clk: %d\n", ret);
-		return ret;
-	}
 	thread->pd_dev = dev;
-	if (drv->desc->cpr_type != CTRL_TYPE_CPRH)
-		thread->attached_cpu_dev = dev;
 
 	/*
 	 * We are exporting the APM and MEM-ACC thresholds to the caller;
@@ -2548,14 +1839,6 @@ static int cpr_pd_attach_dev(struct generic_pm_domain *domain,
 
 	dev_dbg(drv->dev, "attached to: %s\n", dev_name(dev));
 
-	/*
-	 * Everything related to (virtual) corners has to be initialized
-	 * here, when attaching to the power domain, since we need to know
-	 * the maximum frequency for each fuse corner, and this is only
-	 * available after the cpufreq driver has attached to us.
-	 * The reason for this is that we need to know the highest
-	 * frequency associated with each fuse corner.
-	 */
 	ret = dev_pm_opp_get_opp_count(&thread->pd.dev);
 	if (ret < 0) {
 		dev_err(drv->dev, "could not get OPP count\n");
@@ -2573,36 +1856,12 @@ static int cpr_pd_attach_dev(struct generic_pm_domain *domain,
 		return -ENOMEM;
 
 	/*
-	 * On CPR-Hardened the corners are initialized from the operating
-	 * points of the consumer, which cannot be populated before the power
-	 * domain has been attached. The consumer calls back into
-	 * cpr_init_corners() once it has added them.
+	 * The corners are initialized from the operating points of the
+	 * consumer, which cannot be populated before the power domain has
+	 * been attached. The consumer calls back into cpr_init_corners()
+	 * once it has added them.
 	 */
-	if (drv->desc->cpr_type == CTRL_TYPE_CPRH)
-		return 0;
-
-	ret = cpr3_corner_init(thread);
-	if (ret)
-		return dev_err_probe(dev, ret, "Couldn't initialize corners\n");
-
-	if (drv->desc->cpr_type != CTRL_TYPE_CPRH) {
-		ret = cpr3_find_initial_corner(thread);
-		if (ret)
-			return dev_err_probe(dev, ret, "Couldn't find initial corner\n");
-
-		if (acc_desc && acc_desc->config)
-			regmap_multi_reg_write(drv->tcsr, acc_desc->config,
-					       acc_desc->num_regs_per_fuse);
-
-		/* Enable ACC if required */
-		if (acc_desc && acc_desc->enable_mask)
-			regmap_set_bits(drv->tcsr, acc_desc->enable_reg,
-					acc_desc->enable_mask);
-	}
-	dev_info(drv->dev, "thread %d initialized with %u OPPs\n",
-		 thread->id, thread->num_corners);
-
-	return ret;
+	return 0;
 }
 
 static int cpr3_debug_info_show(struct seq_file *s, void *unused)
@@ -2611,22 +1870,14 @@ static int cpr3_debug_info_show(struct seq_file *s, void *unused)
 	struct fuse_corner *fuse = thread->fuse_corners;
 	struct corner *corner = thread->corners;
 	u32 tid = thread->desc->hw_tid;
-	u32 ctl, irq_status, reg;
+	u32 ctl, reg;
 	unsigned int i;
-
-	if (thread->drv->desc->cpr_type != CTRL_TYPE_CPRH) {
-		seq_printf(s, "current_volt = %d uV\n", thread->drv->last_uV);
-		seq_printf(s, "requested voltage: %d uV\n", thread->corner->last_uV);
-	}
-
-	irq_status = cpr_read(thread, CPR3_REG_IRQ_STATUS);
-	seq_printf(s, "irq_status = 0x%x\n", irq_status);
 
 	ctl = cpr_read(thread, CPR3_REG_CPR_CTL);
 	seq_printf(s, "cpr_ctl = 0x%x\n", ctl);
 
-	seq_printf(s, "thread %d - hw tid: %u - enabled: %d:\n",
-		   thread->id, thread->desc->hw_tid, thread->enabled);
+	seq_printf(s, "thread %d - hw tid: %u:\n",
+		   thread->id, thread->desc->hw_tid);
 	seq_printf(s, "%d corners, derived from %d fuse corners\n",
 		   thread->num_corners, thread->desc->num_fuse_corners);
 
@@ -2704,7 +1955,6 @@ static int cpr_thread_init(struct cpr_drv *drv, int tid)
 	const struct cpr_desc *desc = drv->desc;
 	const struct cpr_thread_desc *tdesc = desc->threads[tid];
 	struct cpr_thread *thread = &drv->threads[tid];
-	bool pd_registered = false;
 	int ret, i;
 
 	thread->id = tid;
@@ -2740,47 +1990,20 @@ static int cpr_thread_init(struct cpr_drv *drv, int tid)
 	if (!thread->pd.name)
 		return -EINVAL;
 
-	thread->pd.power_off = cpr_power_off;
-	thread->pd.power_on = cpr_power_on;
 	thread->pd.attach_dev = cpr_pd_attach_dev;
 	thread->pd.detach_dev = cpr_pd_detach_dev;
-
-	/* CPR-Hardened performance states are managed in firmware */
-	if (desc->cpr_type == CTRL_TYPE_CPRH)
-		thread->pd.set_performance_state = cprh_dummy_set_performance_state;
-	else
-		thread->pd.set_performance_state = cpr_set_performance_state;
-
-	/* Anything later than CPR1 must be always-on for now */
+	/* The performance states are applied by the OSM */
+	thread->pd.set_performance_state = cprh_dummy_set_performance_state;
 	thread->pd.flags = GENPD_FLAG_ALWAYS_ON;
 
 	drv->cell_data.domains[tid] = &thread->pd;
 
 	ret = pm_genpd_init(&thread->pd, NULL, false);
-	if (ret < 0)
-		goto fail;
-	else
-		pd_registered = true;
-
-	/* On CPRhardened, the interrupts are managed in firmware */
-	if (desc->cpr_type != CTRL_TYPE_CPRH) {
-		INIT_WORK(&thread->restart_work, cpr_restart_worker);
-
-		ret = devm_request_threaded_irq(drv->dev, drv->irq,
-						NULL, cpr_irq_handler,
-						IRQF_ONESHOT |
-						IRQF_TRIGGER_RISING,
-						"cpr", drv);
-		if (ret)
-			goto fail;
+	if (ret < 0) {
+		/* Unregister all previously registered genpds */
+		for (i = tid - 1; i >= 0; i--)
+			pm_genpd_remove(&drv->threads[i].pd);
 	}
-
-	return 0;
-
-fail:
-	/* Unregister all previously registered genpds */
-	for (i = tid - pd_registered; i >= 0; i--)
-		pm_genpd_remove(&drv->threads[i].pd);
 
 	return ret;
 }
@@ -2841,20 +2064,12 @@ static int cpr_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct cpr_drv *drv;
 	const struct cpr_desc *desc;
-	const struct cpr_acc_desc *data;
-	struct device_node *np;
 	unsigned int i;
 	int ret;
 
-	data = of_device_get_match_data(dev);
-	if (!data || !data->cpr_desc)
+	desc = of_device_get_match_data(dev);
+	if (!desc)
 		return dev_err_probe(dev, -EINVAL, "Couldn't get match data\n");
-
-	desc = data->cpr_desc;
-
-	/* CPRh disallows MEM-ACC access from the HLOS */
-	if (!(data->acc_desc || desc->cpr_type == CTRL_TYPE_CPRH))
-		return dev_err_probe(dev, -EINVAL, "Invalid ACC data\n");
 
 	drv = devm_kzalloc(dev, sizeof(*drv), GFP_KERNEL);
 	if (!drv)
@@ -2877,48 +2092,11 @@ static int cpr_probe(struct platform_device *pdev)
 
 	mutex_init(&drv->lock);
 
-	if (data->acc_desc) {
-		drv->acc_desc = data->acc_desc;
-
-		np = of_parse_phandle(dev->of_node, "qcom,acc", 0);
-		if (!np)
-			return dev_err_probe(dev, -ENODEV, "Couldn't get ACC phandle\n");
-
-		drv->tcsr = syscon_node_to_regmap(np);
-		of_node_put(np);
-		if (IS_ERR(drv->tcsr))
-			return dev_err_probe(dev, PTR_ERR(drv->tcsr),
-					     "Couldn't get regmap from ACC\n");
-	}
-
 	ret = cpr3_resources_init(pdev, drv);
 	if (ret)
 		return dev_err_probe(dev, ret, "Couldn't initialize CPR resources\n");
 
-	drv->irq = platform_get_irq_optional(pdev, 0);
-	if (desc->cpr_type != CTRL_TYPE_CPRH && drv->irq < 0)
-		return dev_err_probe(dev, -EINVAL, "Couldn't get IRQ\n");
-
-	/* On CPRhardened, vreg access it not allowed */
-	drv->vreg = devm_regulator_get_optional(dev, "vdd");
-	if (desc->cpr_type != CTRL_TYPE_CPRH && IS_ERR(drv->vreg))
-		return dev_err_probe(dev, PTR_ERR(drv->vreg), "Couldn't get regulator\n");
-
-	/*
-	 * On at least CPRhardened, vreg is unaccessible and there is no
-	 * way to read linear step from that regulator, hence it is hardcoded
-	 * in the driver;
-	 * When the vreg_step is not declared in the cpr data (or is zero),
-	 * then having access to the vreg regulator is mandatory, as this
-	 * will be retrieved through the regulator API.
-	 */
-	if (desc->vreg_step_fixed)
-		drv->vreg_step = desc->vreg_step_fixed;
-	else
-		drv->vreg_step = regulator_get_linear_step(drv->vreg);
-
-	if (!drv->vreg_step)
-		return dev_err_probe(dev, -EINVAL, "Couldn't get regulator step\n");
+	drv->vreg_step = desc->vreg_step;
 
 	/*
 	 * Initialize fuse corners, since it simply depends
@@ -2947,13 +2125,11 @@ static int cpr_probe(struct platform_device *pdev)
 	 * OSM and CPRh HW to set the supply voltage during the APM
 	 * and/or MEM-ACC switch routine.
 	 */
-	if (desc->cpr_type == CTRL_TYPE_CPRH) {
-		if (desc->apm_crossover && desc->apm_hysteresis >= 0)
-			drv->extra_corners++;
+	if (desc->apm_crossover && desc->apm_hysteresis >= 0)
+		drv->extra_corners++;
 
-		if (desc->mem_acc_threshold)
-			drv->extra_corners++;
-	}
+	if (desc->mem_acc_threshold)
+		drv->extra_corners++;
 
 	/* Initialize all threads */
 	for (i = 0; i < desc->num_threads; i++) {
@@ -2999,8 +2175,8 @@ static void cpr_remove(struct platform_device *pdev)
 	of_genpd_del_provider(pdev->dev.of_node);
 
 	for (i = 0; i < drv->desc->num_threads; i++) {
-		cpr_ctl_disable(&drv->threads[i]);
-		cpr_irq_set(&drv->threads[i], 0);
+		cpr_masked_write(&drv->threads[i], CPR3_REG_CPR_CTL,
+				 CPR3_CPR_CTL_LOOP_EN_MASK, 0);
 		pm_genpd_remove(&drv->threads[i].pd);
 	}
 
@@ -3010,9 +2186,6 @@ static void cpr_remove(struct platform_device *pdev)
 static void cprh_set_loop(struct cpr_drv *drv, bool enable)
 {
 	int i;
-
-	if (drv->desc->cpr_type != CTRL_TYPE_CPRH)
-		return;
 
 	mutex_lock(&drv->lock);
 	for (i = 0; i < drv->desc->num_threads; i++) {
@@ -3043,9 +2216,9 @@ static int cpr_resume(struct device *dev)
 static DEFINE_SIMPLE_DEV_PM_OPS(cpr3_pm_ops, cpr_suspend, cpr_resume);
 
 static const struct of_device_id cpr3_match_table[] = {
-	{ .compatible = "qcom,msm8998-cprh", .data = &msm8998_cpr_acc_desc },
-	{ .compatible = "qcom,sdm630-cprh", .data = &sdm630_cpr_acc_desc },
-	{ .compatible = "qcom,sdm660-cprh", .data = &sdm660_cpr_acc_desc },
+	{ .compatible = "qcom,msm8998-cprh", .data = &msm8998_cpr_desc },
+	{ .compatible = "qcom,sdm630-cprh", .data = &sdm630_cpr_desc },
+	{ .compatible = "qcom,sdm660-cprh", .data = &sdm660_cpr_desc },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, cpr3_match_table);
@@ -3061,5 +2234,5 @@ static struct platform_driver cpr3_driver = {
 };
 module_platform_driver(cpr3_driver)
 
-MODULE_DESCRIPTION("Core Power Reduction (CPR) v3/v4 driver");
+MODULE_DESCRIPTION("Core Power Reduction Hardened (CPRh) driver");
 MODULE_LICENSE("GPL");
