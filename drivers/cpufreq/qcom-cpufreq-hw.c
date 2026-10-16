@@ -43,6 +43,13 @@
 #define OSM_BOOT_TIME_US		5
 #define OSM_PLL_MIN_LVAL		43
 
+/* OSM core clock RCG: 200 MHz from the 300 MHz LMh source divided by 1.5 */
+#define OSM_RCG_CMD			0x0
+#define OSM_RCG_CMD_UPDATE		BIT(0)
+#define OSM_RCG_CFG			0x4
+#define OSM_RCG_CFG_200MHZ		(FIELD_PREP(GENMASK(10, 8), 1) | \
+					 FIELD_PREP(GENMASK(4, 0), 2))
+
 #define GT_IRQ_STATUS			BIT(2)
 
 #define MAX_FREQ_DOMAINS		4
@@ -1795,6 +1802,29 @@ static struct cpufreq_driver cpufreq_qcom_hw_driver = {
 	.set_boost	= cpufreq_boost_set_sw,
 };
 
+/*
+ * The OSM timers and the cycle counter ratio assume a 200 MHz OSM clock, which
+ * the bootloader does not necessarily leave behind.
+ */
+static int qcom_cpufreq_hw_osm_clk_init(struct platform_device *pdev)
+{
+	void __iomem *rcg;
+	u32 val;
+
+	if (!platform_get_resource_byname(pdev, IORESOURCE_MEM, "osm-rcg"))
+		return 0;
+
+	rcg = devm_platform_ioremap_resource_byname(pdev, "osm-rcg");
+	if (IS_ERR(rcg))
+		return PTR_ERR(rcg);
+
+	writel(OSM_RCG_CFG_200MHZ, rcg + OSM_RCG_CFG);
+	writel(readl(rcg + OSM_RCG_CMD) | OSM_RCG_CMD_UPDATE, rcg + OSM_RCG_CMD);
+
+	return readl_poll_timeout(rcg + OSM_RCG_CMD, val,
+				  !(val & OSM_RCG_CMD_UPDATE), 1, 100);
+}
+
 static unsigned long qcom_cpufreq_hw_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
 {
 	struct qcom_cpufreq_data *data = container_of(hw, struct qcom_cpufreq_data, cpu_clk);
@@ -1866,6 +1896,10 @@ static int qcom_cpufreq_hw_driver_probe(struct platform_device *pdev)
 		if (!pd_dev || !pd_dev->dev.driver ||
 		    !device_is_bound(&pd_dev->dev))
 			return -EPROBE_DEFER;
+
+		ret = qcom_cpufreq_hw_osm_clk_init(pdev);
+		if (ret)
+			return dev_err_probe(dev, ret, "Cannot set the OSM clock\n");
 	}
 
 	clk = clk_get(dev, "xo");
