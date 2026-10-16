@@ -3007,6 +3007,41 @@ static void cpr_remove(struct platform_device *pdev)
 	debugfs_remove_recursive(drv->debugfs);
 }
 
+static void cprh_set_loop(struct cpr_drv *drv, bool enable)
+{
+	int i;
+
+	if (drv->desc->cpr_type != CTRL_TYPE_CPRH)
+		return;
+
+	mutex_lock(&drv->lock);
+	for (i = 0; i < drv->desc->num_threads; i++) {
+		struct cpr_thread *thread = &drv->threads[i];
+
+		if (thread->attached_cpu_dev)
+			cpr_masked_write(thread, CPR3_REG_CPR_CTL,
+					 CPR3_CPR_CTL_LOOP_EN_MASK,
+					 enable ? CPR3_CPR_CTL_LOOP_EN_MASK : 0);
+	}
+	mutex_unlock(&drv->lock);
+}
+
+static int cpr_suspend(struct device *dev)
+{
+	cprh_set_loop(dev_get_drvdata(dev), false);
+
+	return 0;
+}
+
+static int cpr_resume(struct device *dev)
+{
+	cprh_set_loop(dev_get_drvdata(dev), true);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(cpr3_pm_ops, cpr_suspend, cpr_resume);
+
 static const struct of_device_id cpr3_match_table[] = {
 	{ .compatible = "qcom,msm8998-cprh", .data = &msm8998_cpr_acc_desc },
 	{ .compatible = "qcom,sdm630-cprh", .data = &sdm630_cpr_acc_desc },
@@ -3021,6 +3056,7 @@ static struct platform_driver cpr3_driver = {
 	.driver		= {
 		.name	= "qcom-cpr3",
 		.of_match_table = cpr3_match_table,
+		.pm	= pm_sleep_ptr(&cpr3_pm_ops),
 	},
 };
 module_platform_driver(cpr3_driver)
