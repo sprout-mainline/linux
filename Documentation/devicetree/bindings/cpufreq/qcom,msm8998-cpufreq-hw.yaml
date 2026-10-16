@@ -16,9 +16,10 @@ description: |
   MSM8998 carries the first iteration of the engine. Unlike the later ones,
   its Operating State Manager (OSM) is not programmed by the firmware, so the
   operating system has to program it before any performance state can be
-  requested. That needs the OSM and ACD register regions in addition to the
-  frequency domains, a clock source for the lowest lookup table entry, and the
-  speed bin of the part, which selects the operating points it supports.
+  requested. That needs the OSM, OSM clock RCG and ACD register regions in
+  addition to the frequency domains, a clock source for the lowest lookup
+  table entry, and the speed bin of the part, which selects the operating
+  points it supports.
 
 properties:
   compatible:
@@ -30,6 +31,7 @@ properties:
       - description: Frequency domain 1 register region
       - description: OSM domain 0 register region
       - description: OSM domain 1 register region
+      - description: OSM core clock RCG
       - description: OSM ACD 0 register region
       - description: OSM ACD 1 register region
 
@@ -39,6 +41,7 @@ properties:
       - const: freq-domain1
       - const: osm-domain0
       - const: osm-domain1
+      - const: osm-rcg
       - const: osm-acd0
       - const: osm-acd1
 
@@ -99,10 +102,11 @@ examples:
             compatible = "qcom,msm8998-cpufreq-hw";
             reg = <0x179c1000 0x1000>, <0x179c3000 0x1000>,
                   <0x179c0000 0x1000>, <0x179c2000 0x1000>,
+                  <0x179d112c 0x8>,
                   <0x17914800 0x100>, <0x17814800 0x100>;
             reg-names = "freq-domain0", "freq-domain1",
                         "osm-domain0", "osm-domain1",
-                        "osm-acd0", "osm-acd1";
+                        "osm-rcg", "osm-acd0", "osm-acd1";
 
             clocks = <&rpmcc RPM_SMD_XO_A_CLK_SRC>, <&gcc HMSS_GPLL0_CLK_SRC>;
             clock-names = "xo", "alternate";
