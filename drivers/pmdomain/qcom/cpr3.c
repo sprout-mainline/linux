@@ -316,6 +316,7 @@ struct cpr_drv {
 	u32			gcnt;
 	u32			speed_bin;
 	u32			fusing_rev;
+	u32			force_highest_corner;
 	u32			last_uV;
 	u32			cpr_hw_rev;
 	u32			reg_corner;
@@ -1462,6 +1463,21 @@ static int cpr3_corner_init(struct cpr_thread *thread)
 		dev_dbg(drv->dev, "corner %d: [%d %d %d] RO%u quot %d\n", i,
 			corner->min_uV, corner->uV, corner->max_uV,
 			fuse->ring_osc_idx, quot);
+	}
+
+	/*
+	 * Partially binned parts are only qualified at the highest corner:
+	 * every corner keeps its frequency but runs with its parameters.
+	 */
+	if (drv->force_highest_corner) {
+		struct corner *top = &thread->corners[thread->num_corners - 1];
+
+		for (corner = thread->corners; corner < top; corner++) {
+			u64 freq = corner->freq;
+
+			*corner = *top;
+			corner->freq = freq;
+		}
 	}
 
 	/* Additional setup for CPRh only */
@@ -2717,6 +2733,11 @@ static int cpr_probe(struct platform_device *pdev)
 	ret = nvmem_cell_read_variable_le_u32(dev, "cpr_fuse_revision", &drv->fusing_rev);
 	if (ret)
 		return dev_err_probe(dev, ret, "Couldn't get revision fuse\n");
+
+	ret = nvmem_cell_read_variable_le_u32(dev, "cpr_force_highest_corner",
+					      &drv->force_highest_corner);
+	if (ret && ret != -ENOENT)
+		return dev_err_probe(dev, ret, "Couldn't get force highest corner fuse\n");
 
 	ret = nvmem_cell_read_variable_le_u32(dev, "cpr_speed_bin", &drv->speed_bin);
 	if (ret)
