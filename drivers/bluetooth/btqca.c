@@ -957,11 +957,15 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 
 	/* WCN399x and WCN6750 supports the Microsoft vendor extension with 0xFD70 as the
 	 * VsMsftOpCode.
+	 *
+	 * Not on WCN3990: with an advertisement monitor offloaded through it, the
+	 * controller (Lenovo S5 Pro, ROM 0x201, crbtfw21.tlv) stopped answering
+	 * ("command 0xfd70 tx timeout") and could not be set up again until a
+	 * reboot. Without the extension the monitors filter on the host.
 	 */
 	switch (soc_type) {
 	case QCA_WCN3950:
 	case QCA_WCN3988:
-	case QCA_WCN3990:
 	case QCA_WCN3991:
 	case QCA_WCN3998:
 	case QCA_WCN6750:
