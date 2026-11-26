@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Lenovo S5 Pro without Bluetooth, for a fallback boot image that does
+ * not touch the WCN3990 Bluetooth core.
+ */
+
+#include "sdm636-lenovo-sprout.dts"
+
+&blsp2_uart1 {
+	status = "disabled";
+
+	/delete-node/ bluetooth;
+};
