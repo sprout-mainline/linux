@@ -627,6 +627,15 @@ static void smb_status_change_work(struct work_struct *work)
 		break;
 	}
 
+	/*
+	 * USBIN_CURRENT_LIMIT_CFG is only used in HC mode; in USB 2.0/3.0
+	 * mode the limit is 100/150/500/900 mA from the USB51/USB3P0 bits.
+	 * Keep SDP in USB 2.0 mode, select HC mode for everything else.
+	 */
+	regmap_update_bits(chip->regmap, chip->base + USBIN_ICL_OPTIONS,
+			   USBIN_MODE_CHG_BIT,
+			   charger_type == POWER_SUPPLY_USB_TYPE_SDP ?
+			   0 : USBIN_MODE_CHG_BIT);
 	smb_set_current_limit(chip, current_ua);
 	power_supply_changed(chip->chg_psy);
 }
