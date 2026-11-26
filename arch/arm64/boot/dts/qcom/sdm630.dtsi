@@ -240,6 +240,7 @@
 	firmware {
 		scm {
 			compatible = "qcom,scm-msm8998", "qcom,scm";
+			qcom,dload-mode = <&tcsr_regs_2 0x13000>;
 		};
 	};
 
@@ -637,6 +638,11 @@
 		tcsr_regs_1: syscon@1f60000 {
 			compatible = "qcom,sdm630-tcsr", "syscon";
 			reg = <0x01f60000 0x20000>;
+		};
+
+		tcsr_regs_2: syscon@1fc0000 {
+			compatible = "qcom,sdm630-tcsr", "syscon";
+			reg = <0x01fc0000 0x26000>;
 		};
 
 		tlmm: pinctrl@3100000 {
