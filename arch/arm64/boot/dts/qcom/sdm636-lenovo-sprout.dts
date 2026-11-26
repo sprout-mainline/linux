@@ -31,6 +31,7 @@
 
 	aliases {
 		serial0 = &blsp1_uart2; /* Debug UART */
+		serial1 = &blsp2_uart1; /* Bluetooth UART */
 	};
 
 	battery: battery {
@@ -131,6 +132,23 @@
 
 &blsp1_uart2 {
 	status = "okay";
+};
+
+/*
+ * WCN3990 Bluetooth. Supplies as the stock bt_wcn3990 node (L9A, L6A,
+ * L19A); the stock tree names no I/O supply, L13A as on whyred.
+ */
+&blsp2_uart1 {
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,wcn3990-bt";
+		vddio-supply = <&vreg_l13a_1p8>;
+		vddxo-supply = <&vreg_l9a_1p8>;
+		vddrf-supply = <&vreg_l6a_1p3>;
+		vddch0-supply = <&vreg_l19a_3p3>;
+		max-speed = <3200000>;
+	};
 };
 
 /*
