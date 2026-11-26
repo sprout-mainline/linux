@@ -137,6 +137,9 @@
 #define USBIN_CMD_IL					0x340
 #define USBIN_SUSPEND_BIT				BIT(0)
 
+#define CMD_HVDCP_2					0x343
+#define RESTART_AICL_BIT				BIT(7)
+
 #define TYPE_C_STATUS_1					0x30B
 #define UFP_TYPEC_MASK					GENMASK(7, 5)
 #define UFP_TYPEC_RDSTD_BIT				BIT(7)
@@ -383,6 +386,10 @@ struct smb_init_register {
  * @batt_info:		Battery data from DT
  * @initial_charge_enable: Charging enable state before hardware setup
  * @status_change_work: Worker to handle plug/unplug events
+ * @aicl_check_work:	Worker checking the result of an AICL rerun
+ * @restart_aicl:	AICL can be restarted from the minimum (PM660)
+ * @aicl_before:	ICL_STATUS before the last AICL rerun
+ * @aicl_retried:	The last AICL rerun has been retried
  * @cable_irq:		USB plugin IRQ
  * @wakeup_enabled:	If the cable IRQ will cause a wakeup
  * @usb_in_i_chan:	USB_IN current measurement channel
@@ -398,6 +405,10 @@ struct smb_chip {
 	u8 initial_charge_enable;
 
 	struct delayed_work status_change_work;
+	struct delayed_work aicl_check_work;
+	bool restart_aicl;
+	unsigned int aicl_before;
+	bool aicl_retried;
 	int cable_irq;
 	bool wakeup_enabled;
 
@@ -579,6 +590,98 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 			    val_raw);
 }
 
+#define AICL_CHECK_DELAY_MS	3000
+
+/*
+ * Once settled, the AICL result only follows the load down (taper,
+ * termination, charging disabled) and is not raised again when the load
+ * comes back, so it has to be rerun. PM660 can restart a complete AICL run
+ * from the minimum (downstream does this rather than trigger AICL, which
+ * starts from the last settled value). On PMI8998 step the limit just
+ * below the settled value and restore it, AICL then ramps up from there.
+ */
+static int smb_restart_aicl(struct smb_chip *chip, unsigned int settled)
+{
+	unsigned int limit;
+	int rc;
+
+	if (chip->restart_aicl)
+		return regmap_update_bits(chip->regmap,
+					  chip->base + CMD_HVDCP_2,
+					  RESTART_AICL_BIT, RESTART_AICL_BIT);
+
+	rc = regmap_read(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
+			 &limit);
+	if (rc < 0)
+		return rc;
+
+	rc = regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
+			  max(settled, 2U) - 1);
+	if (rc < 0)
+		return rc;
+
+	return regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
+			    limit);
+}
+
+static int smb_rerun_aicl(struct smb_chip *chip)
+{
+	unsigned int settled;
+	int rc;
+
+	rc = regmap_read(chip->regmap, chip->base + ICL_STATUS, &settled);
+	if (rc < 0)
+		return rc;
+	/* Input suspended or not powered */
+	if (!settled)
+		return 0;
+
+	rc = smb_restart_aicl(chip, settled);
+	if (rc < 0)
+		return rc;
+
+	chip->aicl_before = settled;
+	chip->aicl_retried = false;
+	mod_delayed_work(system_percpu_wq, &chip->aicl_check_work,
+			 msecs_to_jiffies(AICL_CHECK_DELAY_MS));
+	return 0;
+}
+
+/*
+ * A rerun can leave AICL where it was: seen right after boot, stuck at
+ * 475 mA with the input limited and VBUS at 4.7 V, while later reruns
+ * reached the adapter's 800+ mA. Retry once if the input is still limited
+ * and the limit did not rise.
+ */
+static void smb_aicl_check_work(struct work_struct *work)
+{
+	struct smb_chip *chip = container_of(work, struct smb_chip,
+					     aicl_check_work.work);
+	unsigned int settled, stat;
+
+	if (regmap_read(chip->regmap, chip->base + ICL_STATUS, &settled) < 0 ||
+	    regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
+			&stat) < 0)
+		return;
+
+	dev_dbg(chip->dev, "AICL %s: %u -> %u mA%s\n",
+		chip->aicl_retried ? "retry" : "rerun",
+		chip->aicl_before * CURRENT_SCALE_FACTOR / 1000,
+		settled * CURRENT_SCALE_FACTOR / 1000,
+		stat & INPUT_CURRENT_LIMITED_BIT ? ", input limited" : "");
+
+	if (chip->aicl_retried || !settled || settled > chip->aicl_before ||
+	    !(stat & INPUT_CURRENT_LIMITED_BIT))
+		return;
+
+	if (smb_restart_aicl(chip, settled) < 0)
+		return;
+
+	chip->aicl_retried = true;
+	mod_delayed_work(system_percpu_wq, &chip->aicl_check_work,
+			 msecs_to_jiffies(AICL_CHECK_DELAY_MS));
+}
+
 static void smb_status_change_work(struct work_struct *work)
 {
 	unsigned int charger_type, current_ua;
@@ -637,6 +740,8 @@ static void smb_status_change_work(struct work_struct *work)
 			   charger_type == POWER_SUPPLY_USB_TYPE_SDP ?
 			   0 : USBIN_MODE_CHG_BIT);
 	smb_set_current_limit(chip, current_ua);
+	/* The input may have been powered, and AICL settled, before probe */
+	smb_rerun_aicl(chip);
 	power_supply_changed(chip->chg_psy);
 }
 
@@ -766,8 +871,13 @@ static int smb_set_charge_behaviour(struct smb_chip *chip, int behaviour)
 	if (rc < 0)
 		return rc;
 
-	return regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
-				  USBIN_SUSPEND_BIT, usb_susp);
+	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
+				USBIN_SUSPEND_BIT, usb_susp);
+	if (rc < 0 || behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO)
+		return rc;
+
+	/* AICL settled at the idle load while charging was off */
+	return smb_rerun_aicl(chip);
 }
 
 static int smb_set_property(struct power_supply *psy,
@@ -1094,6 +1204,15 @@ static int smb_probe(struct platform_device *pdev)
 	if (rc < 0)
 		return rc;
 
+	/* Before the power supply: charge_behaviour writes schedule it */
+	rc = devm_delayed_work_autocancel(chip->dev, &chip->aicl_check_work,
+					  smb_aicl_check_work);
+	if (rc)
+		return dev_err_probe(chip->dev, rc,
+				     "Failed to init AICL check work\n");
+	chip->restart_aicl = device_is_compatible(chip->dev,
+						  "qcom,pm660-charger");
+
 	supply_config.drv_data = chip;
 	supply_config.fwnode = dev_fwnode(&pdev->dev);
 
@@ -1211,8 +1330,13 @@ skip_float_voltage:
 		return dev_err_probe(chip->dev, rc,
 				     "Couldn't write fast charge current cfg");
 
-	/* Initialise charger state */
-	schedule_delayed_work(&chip->status_change_work, 0);
+	/*
+	 * Initialise charger state. Like on plug-in, give the charger time to
+	 * start drawing current: AICL only ramps up while the input is
+	 * limited, so a rerun before that would settle at the idle load.
+	 */
+	schedule_delayed_work(&chip->status_change_work,
+			      msecs_to_jiffies(1500));
 
 	return 0;
 }
