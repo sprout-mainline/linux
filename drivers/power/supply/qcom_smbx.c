@@ -664,11 +664,11 @@ static void smb_aicl_check_work(struct work_struct *work)
 			&stat) < 0)
 		return;
 
-	dev_dbg(chip->dev, "AICL %s: %u -> %u mA%s\n",
-		chip->aicl_retried ? "retry" : "rerun",
-		chip->aicl_before * CURRENT_SCALE_FACTOR / 1000,
-		settled * CURRENT_SCALE_FACTOR / 1000,
-		stat & INPUT_CURRENT_LIMITED_BIT ? ", input limited" : "");
+	dev_info(chip->dev, "AICL %s: %u -> %u mA%s\n",
+		 chip->aicl_retried ? "retry" : "rerun",
+		 chip->aicl_before * CURRENT_SCALE_FACTOR / 1000,
+		 settled * CURRENT_SCALE_FACTOR / 1000,
+		 stat & INPUT_CURRENT_LIMITED_BIT ? ", input limited" : "");
 
 	if (chip->aicl_retried || !settled || settled > chip->aicl_before ||
 	    !(stat & INPUT_CURRENT_LIMITED_BIT))
