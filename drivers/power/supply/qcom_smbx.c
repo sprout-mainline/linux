@@ -387,9 +387,11 @@ struct smb_init_register {
  * @initial_charge_enable: Charging enable state before hardware setup
  * @status_change_work: Worker to handle plug/unplug events
  * @aicl_check_work:	Worker checking the result of an AICL rerun
+ * @aicl_recheck_work:	Worker rerunning AICL when the input is limited
  * @restart_aicl:	AICL can be restarted from the minimum (PM660)
  * @aicl_before:	ICL_STATUS before the last AICL rerun
  * @aicl_retried:	The last AICL rerun has been retried
+ * @aicl_rerun_time:	Time of the last AICL rerun, in jiffies
  * @cable_irq:		USB plugin IRQ
  * @wakeup_enabled:	If the cable IRQ will cause a wakeup
  * @usb_in_i_chan:	USB_IN current measurement channel
@@ -406,9 +408,11 @@ struct smb_chip {
 
 	struct delayed_work status_change_work;
 	struct delayed_work aicl_check_work;
+	struct delayed_work aicl_recheck_work;
 	bool restart_aicl;
 	unsigned int aicl_before;
 	bool aicl_retried;
+	unsigned long aicl_rerun_time;
 	int cable_irq;
 	bool wakeup_enabled;
 
@@ -591,6 +595,8 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 }
 
 #define AICL_CHECK_DELAY_MS	3000
+#define AICL_RECHECK_PERIOD_MS	(10 * 60 * 1000)
+#define AICL_RECHECK_HOLDOFF_MS	(60 * 1000)
 
 /*
  * Once settled, the AICL result only follows the load down (taper,
@@ -642,6 +648,7 @@ static int smb_rerun_aicl(struct smb_chip *chip)
 
 	chip->aicl_before = settled;
 	chip->aicl_retried = false;
+	chip->aicl_rerun_time = jiffies;
 	mod_delayed_work(system_percpu_wq, &chip->aicl_check_work,
 			 msecs_to_jiffies(AICL_CHECK_DELAY_MS));
 	return 0;
@@ -680,6 +687,37 @@ static void smb_aicl_check_work(struct work_struct *work)
 	chip->aicl_retried = true;
 	mod_delayed_work(system_percpu_wq, &chip->aicl_check_work,
 			 msecs_to_jiffies(AICL_CHECK_DELAY_MS));
+}
+
+/*
+ * Once a run is done, continuous AICL lowers the limit each time the input
+ * voltage dips under its threshold and does not raise it again. With little
+ * margin (a weak adapter, a resistive cable or contact) load steps can bring
+ * it below the load, and the battery then covers the rest with the charger
+ * connected. Check periodically, and soon after the charger changes state (a
+ * recharge starts from the limit settled while idle), and rerun AICL when
+ * the input is limited below the configured limit and no rerun happened in
+ * the last minute.
+ */
+static void smb_aicl_recheck_work(struct work_struct *work)
+{
+	struct smb_chip *chip = container_of(work, struct smb_chip,
+					     aicl_recheck_work.work);
+	unsigned int settled, limit, stat;
+
+	/* ICL_STATUS is 0 while the input is unpowered or suspended */
+	if (!regmap_read(chip->regmap, chip->base + ICL_STATUS, &settled) &&
+	    !regmap_read(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
+			 &limit) &&
+	    !regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
+			 &stat) &&
+	    settled && settled < limit && (stat & INPUT_CURRENT_LIMITED_BIT) &&
+	    time_after(jiffies, chip->aicl_rerun_time +
+		       msecs_to_jiffies(AICL_RECHECK_HOLDOFF_MS)))
+		smb_rerun_aicl(chip);
+
+	mod_delayed_work(system_percpu_wq, &chip->aicl_recheck_work,
+			 msecs_to_jiffies(AICL_RECHECK_PERIOD_MS));
 }
 
 static void smb_status_change_work(struct work_struct *work)
@@ -962,6 +1000,9 @@ static irqreturn_t smb_handle_chg_state_change(int irq, void *data)
 	struct smb_chip *chip = data;
 
 	power_supply_changed(chip->chg_psy);
+	/* Give a recharge time to draw current, AICL only ramps up then */
+	mod_delayed_work(system_percpu_wq, &chip->aicl_recheck_work,
+			 msecs_to_jiffies(AICL_CHECK_DELAY_MS));
 
 	return IRQ_HANDLED;
 }
@@ -1210,6 +1251,11 @@ static int smb_probe(struct platform_device *pdev)
 	if (rc)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to init AICL check work\n");
+	rc = devm_delayed_work_autocancel(chip->dev, &chip->aicl_recheck_work,
+					  smb_aicl_recheck_work);
+	if (rc)
+		return dev_err_probe(chip->dev, rc,
+				     "Failed to init AICL recheck work\n");
 	chip->restart_aicl = device_is_compatible(chip->dev,
 						  "qcom,pm660-charger");
 
@@ -1337,6 +1383,8 @@ skip_float_voltage:
 	 */
 	schedule_delayed_work(&chip->status_change_work,
 			      msecs_to_jiffies(1500));
+	queue_delayed_work(system_percpu_wq, &chip->aicl_recheck_work,
+			   msecs_to_jiffies(AICL_RECHECK_PERIOD_MS));
 
 	return 0;
 }
