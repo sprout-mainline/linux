@@ -1159,6 +1159,19 @@ static const struct smb_init_register smb_init_seq[] = {
 	{ .addr = PRE_CHARGE_CURRENT_CFG,
 	  .mask = PRE_CHARGE_CURRENT_SETTING_MASK,
 	  .val = 500000 / CURRENT_SCALE_FACTOR },
+	/*
+	 * Keep the hardware JEITA hard limits and the reduced charge current
+	 * below the cold soft limit, and turn off the rest of the soft limit
+	 * compensation (downstream turns all of it off for software JEITA).
+	 * With the float voltage compensation on, a cool battery charges to a
+	 * lower float voltage, and once it gets there charging stops and
+	 * restarts several times a second.
+	 */
+	{ .addr = JEITA_EN_CFG,
+	  .mask = JEITA_EN_HARDLIMIT_BIT | JEITA_EN_HOT_SL_FCV_BIT |
+		  JEITA_EN_COLD_SL_FCV_BIT | JEITA_EN_HOT_SL_CCC_BIT |
+		  JEITA_EN_COLD_SL_CCC_BIT,
+	  .val = JEITA_EN_HARDLIMIT_BIT | JEITA_EN_COLD_SL_CCC_BIT },
 };
 
 static int smb_init_hw(struct smb_chip *chip)
