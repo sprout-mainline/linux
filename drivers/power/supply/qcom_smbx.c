@@ -392,6 +392,7 @@ struct smb_init_register {
  * @aicl_before:	ICL_STATUS before the last AICL rerun
  * @aicl_retried:	The last AICL rerun has been retried
  * @aicl_rerun_time:	Time of the last AICL rerun, in jiffies
+ * @aicl_limited_count:	Consecutive checks that found the input limited
  * @cable_irq:		USB plugin IRQ
  * @wakeup_enabled:	If the cable IRQ will cause a wakeup
  * @usb_in_i_chan:	USB_IN current measurement channel
@@ -413,6 +414,7 @@ struct smb_chip {
 	unsigned int aicl_before;
 	bool aicl_retried;
 	unsigned long aicl_rerun_time;
+	unsigned int aicl_limited_count;
 	int cable_irq;
 	bool wakeup_enabled;
 
@@ -597,6 +599,8 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 #define AICL_CHECK_DELAY_MS	3000
 #define AICL_RECHECK_PERIOD_MS	(10 * 60 * 1000)
 #define AICL_RECHECK_HOLDOFF_MS	(60 * 1000)
+#define AICL_LIMITED_CHECKS	3
+#define AICL_LIMITED_INTERVAL_MS	1000
 
 /*
  * Once settled, the AICL result only follows the load down (taper,
@@ -697,7 +701,10 @@ static void smb_aicl_check_work(struct work_struct *work)
  * connected. Check periodically, and soon after the charger changes state (a
  * recharge starts from the limit settled while idle), and rerun AICL when
  * the input is limited below the configured limit and no rerun happened in
- * the last minute.
+ * the last minute. The input is also limited for a moment by short load
+ * bursts; a rerun then starts from the minimum after the burst and stops
+ * there, so only rerun when the input stays limited for a few checks in a
+ * row.
  */
 static void smb_aicl_recheck_work(struct work_struct *work)
 {
@@ -713,9 +720,17 @@ static void smb_aicl_recheck_work(struct work_struct *work)
 			 &stat) &&
 	    settled && settled < limit && (stat & INPUT_CURRENT_LIMITED_BIT) &&
 	    time_after(jiffies, chip->aicl_rerun_time +
-		       msecs_to_jiffies(AICL_RECHECK_HOLDOFF_MS)))
+		       msecs_to_jiffies(AICL_RECHECK_HOLDOFF_MS))) {
+		if (++chip->aicl_limited_count < AICL_LIMITED_CHECKS) {
+			mod_delayed_work(system_percpu_wq,
+					 &chip->aicl_recheck_work,
+					 msecs_to_jiffies(AICL_LIMITED_INTERVAL_MS));
+			return;
+		}
 		smb_rerun_aicl(chip);
+	}
 
+	chip->aicl_limited_count = 0;
 	mod_delayed_work(system_percpu_wq, &chip->aicl_recheck_work,
 			 msecs_to_jiffies(AICL_RECHECK_PERIOD_MS));
 }
