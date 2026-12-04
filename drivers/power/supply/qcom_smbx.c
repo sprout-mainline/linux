@@ -1013,11 +1013,20 @@ static irqreturn_t smb_handle_usb_icl_change(int irq, void *data)
 static irqreturn_t smb_handle_chg_state_change(int irq, void *data)
 {
 	struct smb_chip *chip = data;
+	unsigned long delay = msecs_to_jiffies(AICL_CHECK_DELAY_MS);
 
 	power_supply_changed(chip->chg_psy);
-	/* Give a recharge time to draw current, AICL only ramps up then */
-	mod_delayed_work(system_percpu_wq, &chip->aicl_recheck_work,
-			 msecs_to_jiffies(AICL_CHECK_DELAY_MS));
+	/*
+	 * Give a recharge time to draw current, AICL only ramps up then. The
+	 * state can change several times a second (charging stopping and
+	 * restarting at a lowered float voltage), so bring the check forward
+	 * but never postpone one that is due sooner.
+	 */
+	if (!delayed_work_pending(&chip->aicl_recheck_work) ||
+	    time_after(READ_ONCE(chip->aicl_recheck_work.timer.expires),
+		       jiffies + delay))
+		mod_delayed_work(system_percpu_wq, &chip->aicl_recheck_work,
+				 delay);
 
 	return IRQ_HANDLED;
 }
