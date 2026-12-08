@@ -15,6 +15,7 @@
 #include <linux/kernel.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/of.h>
@@ -139,6 +140,9 @@
 
 #define CMD_HVDCP_2					0x343
 #define RESTART_AICL_BIT				BIT(7)
+#define FORCE_9V_BIT					BIT(4)
+#define FORCE_5V_BIT					BIT(3)
+#define SINGLE_INCREMENT_BIT				BIT(0)
 
 #define TYPE_C_STATUS_1					0x30B
 #define UFP_TYPEC_MASK					GENMASK(7, 5)
@@ -223,6 +227,11 @@
 #define EN_TRYSINK_MODE_BIT				BIT(2)
 #define EN_LEGACY_CABLE_DETECTION_BIT			BIT(1)
 #define ALLOW_PD_DRING_UFP_TCCDB_BIT			BIT(0)
+
+#define USBIN_ADAPTER_ALLOW_CFG				0x360
+#define USBIN_ADAPTER_ALLOW_MASK			GENMASK(3, 0)
+#define USBIN_ADAPTER_ALLOW_5V_OR_9V			3
+#define USBIN_ADAPTER_ALLOW_5V_TO_9V			8
 
 #define USBIN_OPTIONS_1_CFG				0x362
 #define CABLE_R_SEL_BIT					BIT(7)
@@ -371,6 +380,29 @@ enum charger_status {
 	DISABLE_CHARGE,
 };
 
+/*
+ * Quick Charge (HVDCP) on a DCP: after the BC1.2 check the charger keeps
+ * D+ at 0.6 V; a Quick Charge adapter answers by opening its D+/D- short,
+ * and the charger's authentication then tells QC 2.0 from QC 3.0. The
+ * adapter stays at 5 V until the charger sets a voltage on D+/D-, and goes
+ * back to 5 V by itself when D+ falls (unplug, BC1.2 rerun).
+ */
+enum smb_qc_mode {
+	QC_MODE_OFF,		/* checks off, 5 V (the old behaviour) */
+	QC_MODE_DETECT,		/* check and authenticate, stay at 5 V */
+	QC_MODE_9V,		/* ask a Quick Charge adapter for 9 V */
+};
+
+enum smb_qc_state {
+	QC_IDLE,		/* no input, not a DCP, or checks off */
+	QC_DETECT,		/* waiting for the check and authentication */
+	QC_NONE,		/* the adapter did not answer */
+	QC_5V,			/* Quick Charge adapter at 5 V */
+	QC_RAMP,		/* 9 V asked for, waiting for it */
+	QC_9V,			/* at 9 V, input voltage watched */
+	QC_FAILED,		/* back at 5 V after a problem, until a replug */
+};
+
 struct smb_init_register {
 	u16 addr;
 	u8 mask;
@@ -393,6 +425,17 @@ struct smb_init_register {
  * @aicl_retried:	The last AICL rerun has been retried
  * @aicl_rerun_time:	Time of the last AICL rerun, in jiffies
  * @aicl_limited_count:	Consecutive checks that found the input limited
+ * @qc_work:		Worker following Quick Charge detection and the 9 V input
+ * @qc_lock:		Protects the Quick Charge fields below
+ * @qc_mode:		Quick Charge mode (enum smb_qc_mode)
+ * @qc_state:		Quick Charge state (enum smb_qc_state)
+ * @qc_polls:		Polls in the current Quick Charge state
+ * @qc_bad:		Consecutive 9 V checks out of range
+ * @qc_steps:		QC 3.0 voltage steps asked for
+ * @qc_adapter:		QC_2P0_BIT or QC_3P0_BIT from the authentication
+ * @qc_vbus_uv:		Last input voltage read by the Quick Charge worker
+ * @qc_reason:		Why the input went back to 5 V
+ * @qc_5v_icl_ua:	Input current limit for a DCP at 5 V
  * @cable_irq:		USB plugin IRQ
  * @wakeup_enabled:	If the cable IRQ will cause a wakeup
  * @usb_in_i_chan:	USB_IN current measurement channel
@@ -415,6 +458,17 @@ struct smb_chip {
 	bool aicl_retried;
 	unsigned long aicl_rerun_time;
 	unsigned int aicl_limited_count;
+	struct delayed_work qc_work;
+	struct mutex qc_lock; /* protects the qc_ fields below */
+	enum smb_qc_mode qc_mode;
+	enum smb_qc_state qc_state;
+	unsigned int qc_polls;
+	unsigned int qc_bad;
+	unsigned int qc_steps;
+	unsigned int qc_adapter;
+	int qc_vbus_uv;
+	const char *qc_reason;
+	unsigned int qc_5v_icl_ua;
 	int cable_irq;
 	bool wakeup_enabled;
 
@@ -735,6 +789,370 @@ static void smb_aicl_recheck_work(struct work_struct *work)
 			 msecs_to_jiffies(AICL_RECHECK_PERIOD_MS));
 }
 
+static int qc_mode_param = QC_MODE_OFF;
+module_param_named(qc_mode, qc_mode_param, int, 0444);
+MODULE_PARM_DESC(qc_mode,
+		 "Quick Charge at probe: 0 off, 1 detect only (5 V), 2 ask for 9 V");
+
+static unsigned int qc_icl_ua = 700000;
+module_param(qc_icl_ua, uint, 0644);
+MODULE_PARM_DESC(qc_icl_ua, "Input current limit at 9 V, uA (300000-1000000)");
+
+#define QC_DETECT_POLL_MS	250
+#define QC_DETECT_POLLS		32	/* BC1.2 ~1.3 s, check ~1.8 s, auth */
+#define QC_RAMP_POLL_MS		100
+#define QC_RAMP_POLLS		30
+#define QC3_STEP_MS		100
+#define QC3_STEPS_9V		20	/* 0.2 V each; also the limit in 0x135B */
+#define QC_GUARD_MS		1000
+#define QC_GUARD_BAD		2
+#define QC_FAILED_POLLS		3
+#define QC_RAMP_ICL_UA		1000000U
+#define QC_ICL_MIN_UA		300000U
+#define QC_5V_MAX_UV		6000000
+#define QC_9V_MIN_UV		7000000
+#define QC_9V_REACHED_UV	8000000
+#define QC_9V_MAX_UV		10000000
+
+static const char * const smb_qc_state_names[] = {
+	[QC_IDLE] = "idle",
+	[QC_DETECT] = "detect",
+	[QC_NONE] = "none",
+	[QC_5V] = "5v",
+	[QC_RAMP] = "ramp",
+	[QC_9V] = "9v",
+	[QC_FAILED] = "failed",
+};
+
+/* VBUS present, also while the input is suspended */
+static bool smb_usbin_present(struct smb_chip *chip)
+{
+	unsigned int stat;
+
+	return !regmap_read(chip->regmap, chip->base + INT_RT_STS, &stat) &&
+	       (stat & USBIN_PLUGIN_RT_STS_BIT);
+}
+
+static unsigned int smb_qc_icl(void)
+{
+	return clamp_t(unsigned int, READ_ONCE(qc_icl_ua), QC_ICL_MIN_UA,
+		       QC_RAMP_ICL_UA);
+}
+
+/* Autonomous mode would change the voltage by itself: keep it off */
+static int smb_qc_configure(struct smb_chip *chip)
+{
+	return regmap_update_bits(chip->regmap,
+				  chip->base + USBIN_OPTIONS_1_CFG,
+				  HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT |
+				  HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT,
+				  chip->qc_mode == QC_MODE_OFF ? 0 :
+				  HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT);
+}
+
+/*
+ * With qc_lock held: leave 9 V, or the way there, for 5 V. FORCE_5V is
+ * enough for QC 2.0 but may be ignored like FORCE_9V on a QC 3.0 adapter,
+ * so also rerun BC1.2 with the check off: D+ falls, and any Quick Charge
+ * adapter goes back to 5 V and shorts D+/D- again. The check is turned
+ * back on at the next unplug. Takes no workers: also used on unbind.
+ */
+static void smb_qc_to_5v(struct smb_chip *chip, enum smb_qc_state next,
+			 const char *why)
+{
+	if (chip->qc_state == QC_RAMP || chip->qc_state == QC_9V) {
+		regmap_write(chip->regmap, chip->base + CMD_HVDCP_2,
+			     FORCE_5V_BIT);
+		regmap_update_bits(chip->regmap,
+				   chip->base + USBIN_OPTIONS_1_CFG,
+				   HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT, 0);
+		regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
+				   APSD_RERUN_BIT, APSD_RERUN_BIT);
+		smb_set_current_limit(chip, chip->qc_5v_icl_ua);
+		chip->qc_reason = why;
+		dev_warn(chip->dev, "Quick Charge: back to 5 V: %s\n", why);
+	}
+	chip->qc_state = next;
+	chip->qc_polls = 0;
+	chip->qc_bad = 0;
+}
+
+/* With qc_lock held; returns the delay to the next check in ms, or 0 */
+static unsigned int smb_qc_request_9v(struct smb_chip *chip)
+{
+	unsigned int allow;
+	int rc;
+
+	if (!(chip->qc_adapter & (QC_2P0_BIT | QC_3P0_BIT))) {
+		dev_warn(chip->dev, "Quick Charge: adapter not authenticated, staying at 5 V\n");
+		return 0;
+	}
+
+	rc = regmap_read(chip->regmap, chip->base + USBIN_ADAPTER_ALLOW_CFG,
+			 &allow);
+	allow &= USBIN_ADAPTER_ALLOW_MASK;
+	if (rc || (allow != USBIN_ADAPTER_ALLOW_5V_OR_9V &&
+		   allow != USBIN_ADAPTER_ALLOW_5V_TO_9V)) {
+		dev_warn(chip->dev, "Quick Charge: adapter allowance %#x, staying at 5 V\n",
+			 allow);
+		return 0;
+	}
+
+	/* Like downstream: limit the input to 1 A before asking for more */
+	smb_set_current_limit(chip, QC_RAMP_ICL_UA);
+	chip->qc_state = QC_RAMP;
+	chip->qc_polls = 0;
+	chip->qc_steps = 0;
+
+	/* QC 3.0 ignores FORCE_9V (seen 2026-12-06): step up, see the worker */
+	if (chip->qc_adapter & QC_3P0_BIT)
+		return QC3_STEP_MS;
+
+	rc = regmap_write(chip->regmap, chip->base + CMD_HVDCP_2, FORCE_9V_BIT);
+	if (rc) {
+		smb_set_current_limit(chip, chip->qc_5v_icl_ua);
+		chip->qc_state = QC_5V;
+		return 0;
+	}
+	return QC_RAMP_POLL_MS;
+}
+
+/* With qc_lock held */
+static unsigned int smb_qc_detect(struct smb_chip *chip)
+{
+	unsigned int apsd, result;
+
+	if (regmap_read(chip->regmap, chip->base + APSD_STATUS, &apsd) ||
+	    regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &result))
+		return QC_DETECT_POLL_MS;
+
+	if ((apsd & QC_CHARGER_BIT) && (apsd & QC_AUTH_DONE_STATUS_BIT)) {
+		chip->qc_adapter = result & (QC_2P0_BIT | QC_3P0_BIT);
+		chip->qc_state = QC_5V;
+		dev_info(chip->dev, "Quick Charge %s adapter (APSD %#04x %#04x)\n",
+			 result & QC_3P0_BIT ? "3.0" : "2.0", apsd, result);
+		return chip->qc_mode == QC_MODE_9V ? smb_qc_request_9v(chip) : 0;
+	}
+
+	if (!(apsd & QC_CHARGER_BIT) && (apsd & HVDCP_CHECK_TIMEOUT_BIT)) {
+		chip->qc_state = QC_NONE;
+		dev_info(chip->dev, "Quick Charge: no answer from the adapter\n");
+		return 0;
+	}
+
+	if (++chip->qc_polls < QC_DETECT_POLLS)
+		return QC_DETECT_POLL_MS;
+
+	/* No authentication, or no check at all (D+ pulled up?) */
+	chip->qc_state = QC_NONE;
+	dev_info(chip->dev, "Quick Charge: check not finished (APSD %#04x %#04x)\n",
+		 apsd, result);
+	return 0;
+}
+
+static void smb_qc_work(struct work_struct *work)
+{
+	struct smb_chip *chip = container_of(work, struct smb_chip,
+					     qc_work.work);
+	unsigned int delay = 0, stat;
+	int uv = 0, rc;
+
+	mutex_lock(&chip->qc_lock);
+
+	if (!smb_usbin_present(chip)) {
+		/* Unplugged: the adapter is back at 5 V; check the next one */
+		if (chip->qc_state != QC_IDLE)
+			smb_qc_configure(chip);
+		chip->qc_state = QC_IDLE;
+		goto out;
+	}
+
+	switch (chip->qc_state) {
+	case QC_DETECT:
+		delay = smb_qc_detect(chip);
+		break;
+	case QC_RAMP:
+		rc = iio_read_channel_processed(chip->usb_in_v_chan, &uv);
+		if ((chip->qc_adapter & QC_3P0_BIT) &&
+		    chip->qc_steps < QC3_STEPS_9V &&
+		    (rc || uv <= QC_9V_MAX_UV)) {
+			/* QC 3.0: one 0.2 V step at a time */
+			regmap_write(chip->regmap, chip->base + CMD_HVDCP_2,
+				     SINGLE_INCREMENT_BIT);
+			chip->qc_steps++;
+			delay = QC3_STEP_MS;
+			break;
+		}
+		if (!rc && uv >= QC_9V_REACHED_UV && uv <= QC_9V_MAX_UV) {
+			smb_set_current_limit(chip, smb_qc_icl());
+			smb_rerun_aicl(chip);
+			chip->qc_state = QC_9V;
+			chip->qc_bad = 0;
+			chip->qc_reason = NULL;
+			dev_info(chip->dev, "Quick Charge: input at %d mV after %u steps, limit %u mA\n",
+				 uv / 1000, chip->qc_steps, smb_qc_icl() / 1000);
+		} else if (!rc && uv > QC_9V_MAX_UV) {
+			smb_qc_to_5v(chip, QC_FAILED, "over 10 V");
+		} else if (++chip->qc_polls >= QC_RAMP_POLLS) {
+			smb_qc_to_5v(chip, QC_FAILED, "9 V not reached");
+		} else {
+			delay = QC_RAMP_POLL_MS;
+			break;
+		}
+		delay = QC_GUARD_MS;
+		break;
+	case QC_9V:
+		rc = iio_read_channel_processed(chip->usb_in_v_chan, &uv);
+		if (!regmap_read(chip->regmap, chip->base + INT_RT_STS, &stat) &&
+		    (stat & USBIN_OV_RT_STS_BIT))
+			smb_qc_to_5v(chip, QC_FAILED, "input over-voltage");
+		else if (!rc && uv >= QC_9V_MIN_UV && uv <= QC_9V_MAX_UV)
+			chip->qc_bad = 0;
+		else if (++chip->qc_bad >= QC_GUARD_BAD)
+			smb_qc_to_5v(chip, QC_FAILED,
+				     rc ? "input voltage unreadable" :
+				     uv > QC_9V_MAX_UV ? "over 10 V" :
+				     "under 7 V");
+		delay = QC_GUARD_MS;
+		break;
+	case QC_FAILED:
+		/* Make sure the adapter did go back to 5 V */
+		rc = iio_read_channel_processed(chip->usb_in_v_chan, &uv);
+		chip->qc_polls++;
+		if (!rc && uv < QC_5V_MAX_UV) {
+			/* BC1.2 takes ~1.3 s; then let AICL find the limit */
+			if (chip->qc_polls < 2) {
+				delay = QC_GUARD_MS;
+				break;
+			}
+			if (chip->qc_polls > QC_FAILED_POLLS) {
+				regmap_update_bits(chip->regmap,
+						   chip->base + USBIN_CMD_IL,
+						   USBIN_SUSPEND_BIT, 0);
+				dev_info(chip->dev, "Quick Charge: input back at %d mV\n",
+					 uv / 1000);
+			}
+			smb_set_current_limit(chip, chip->qc_5v_icl_ua);
+			smb_rerun_aicl(chip);
+			break;
+		}
+		/*
+		 * The adapter stays up: keep the power as at 9 V and suspend
+		 * the input. Userspace may resume it; keep watching.
+		 */
+		if (chip->qc_polls == QC_FAILED_POLLS) {
+			smb_set_current_limit(chip, smb_qc_icl());
+			regmap_update_bits(chip->regmap,
+					   chip->base + USBIN_CMD_IL,
+					   USBIN_SUSPEND_BIT, USBIN_SUSPEND_BIT);
+			dev_err(chip->dev, "Quick Charge: input still at %d mV, suspended\n",
+				uv / 1000);
+		}
+		delay = QC_GUARD_MS;
+		break;
+	default:
+		break;
+	}
+	if (uv)
+		chip->qc_vbus_uv = uv;
+out:
+	if (delay)
+		mod_delayed_work(system_percpu_wq, &chip->qc_work,
+				 msecs_to_jiffies(delay));
+	mutex_unlock(&chip->qc_lock);
+}
+
+/* A DCP is connected: check it for Quick Charge */
+static void smb_qc_start(struct smb_chip *chip)
+{
+	mutex_lock(&chip->qc_lock);
+	if (chip->qc_mode != QC_MODE_OFF && chip->qc_state == QC_IDLE) {
+		chip->qc_state = QC_DETECT;
+		chip->qc_polls = 0;
+		chip->qc_adapter = 0;
+		mod_delayed_work(system_percpu_wq, &chip->qc_work, 0);
+	}
+	mutex_unlock(&chip->qc_lock);
+}
+
+static void smb_qc_stop(struct smb_chip *chip, const char *why)
+{
+	mutex_lock(&chip->qc_lock);
+	smb_qc_to_5v(chip, QC_IDLE, why);
+	chip->qc_mode = QC_MODE_OFF;
+	smb_qc_configure(chip);
+	mutex_unlock(&chip->qc_lock);
+}
+
+static void smb_qc_release(void *data)
+{
+	smb_qc_stop(data, "driver removed");
+}
+
+static ssize_t qc_mode_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct smb_chip *chip = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(chip->qc_mode));
+}
+
+static ssize_t qc_mode_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct smb_chip *chip = dev_get_drvdata(dev);
+	unsigned int mode;
+	int rc;
+
+	rc = kstrtouint(buf, 0, &mode);
+	if (rc)
+		return rc;
+	if (mode > QC_MODE_9V)
+		return -EINVAL;
+
+	mutex_lock(&chip->qc_lock);
+	smb_qc_to_5v(chip, QC_IDLE, "mode changed");
+	chip->qc_mode = mode;
+	rc = smb_qc_configure(chip);
+	/* Rerun BC1.2: D+ falls, so the adapter leaves Quick Charge mode */
+	if (!rc && smb_usbin_present(chip)) {
+		rc = regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
+					APSD_RERUN_BIT, APSD_RERUN_BIT);
+		mod_delayed_work(system_percpu_wq, &chip->status_change_work,
+				 msecs_to_jiffies(1500));
+	}
+	mutex_unlock(&chip->qc_lock);
+
+	return rc ? rc : count;
+}
+static DEVICE_ATTR_RW(qc_mode);
+
+static ssize_t qc_state_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct smb_chip *chip = dev_get_drvdata(dev);
+	ssize_t len;
+
+	mutex_lock(&chip->qc_lock);
+	len = sysfs_emit(buf, "%s %s %d %s\n",
+			 smb_qc_state_names[chip->qc_state],
+			 chip->qc_adapter & QC_3P0_BIT ? "qc3" :
+			 chip->qc_adapter & QC_2P0_BIT ? "qc2" : "-",
+			 chip->qc_vbus_uv / 1000,
+			 chip->qc_reason ?: "-");
+	mutex_unlock(&chip->qc_lock);
+
+	return len;
+}
+static DEVICE_ATTR_RO(qc_state);
+
+static struct attribute *smb_attrs[] = {
+	&dev_attr_qc_mode.attr,
+	&dev_attr_qc_state.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(smb);
+
 static void smb_status_change_work(struct work_struct *work)
 {
 	unsigned int charger_type, current_ua;
@@ -788,14 +1206,23 @@ static void smb_status_change_work(struct work_struct *work)
 	 * mode the limit is 100/150/500/900 mA from the USB51/USB3P0 bits.
 	 * Keep SDP in USB 2.0 mode, select HC mode for everything else.
 	 */
+	mutex_lock(&chip->qc_lock);
+	if (chip->qc_state == QC_RAMP)
+		current_ua = min(current_ua, QC_RAMP_ICL_UA);
+	else if (chip->qc_state == QC_9V)
+		current_ua = smb_qc_icl();
 	regmap_update_bits(chip->regmap, chip->base + USBIN_ICL_OPTIONS,
 			   USBIN_MODE_CHG_BIT,
 			   charger_type == POWER_SUPPLY_USB_TYPE_SDP ?
 			   0 : USBIN_MODE_CHG_BIT);
 	smb_set_current_limit(chip, current_ua);
+	mutex_unlock(&chip->qc_lock);
 	/* The input may have been powered, and AICL settled, before probe */
 	smb_rerun_aicl(chip);
 	power_supply_changed(chip->chg_psy);
+
+	if (charger_type == POWER_SUPPLY_USB_TYPE_DCP)
+		smb_qc_start(chip);
 }
 
 static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
@@ -994,6 +1421,8 @@ static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
 	struct smb_chip *chip = data;
 
 	power_supply_changed(chip->chg_psy);
+	/* Forget the Quick Charge state on unplug */
+	mod_delayed_work(system_percpu_wq, &chip->qc_work, 0);
 
 	schedule_delayed_work(&chip->status_change_work,
 			      msecs_to_jiffies(1500));
@@ -1223,7 +1652,7 @@ static int smb_probe(struct platform_device *pdev)
 	unsigned int charge_enable;
 	unsigned int float_voltage_sel;
 	int float_voltage_uv;
-	int rc, irq;
+	int rc, irq, uv;
 
 	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
 	if (!chip)
@@ -1265,6 +1694,25 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, rc,
 				     "Couldn't register charging state rollback\n");
 
+	/*
+	 * An adapter left above 5 V (a crash, or an earlier instance of the
+	 * driver): the Quick Charge status can't tell, it shows continuous
+	 * mode at 5 V too. FORCE_5V for QC 2.0; for QC 3.0 an APSD rerun with
+	 * HVDCP off lowers D+, which puts any Quick Charge adapter back to 5 V.
+	 */
+	if (!iio_read_channel_processed(chip->usb_in_v_chan, &uv) &&
+	    uv > QC_5V_MAX_UV) {
+		dev_warn(chip->dev, "input at %d mV, asking the adapter for 5 V\n",
+			 uv / 1000);
+		regmap_write(chip->regmap, chip->base + CMD_HVDCP_2,
+			     FORCE_5V_BIT);
+		regmap_update_bits(chip->regmap,
+				   chip->base + USBIN_OPTIONS_1_CFG,
+				   HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT, 0);
+		regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
+				   APSD_RERUN_BIT, APSD_RERUN_BIT);
+	}
+
 	rc = smb_init_hw(chip);
 	if (rc < 0)
 		return rc;
@@ -1282,6 +1730,28 @@ static int smb_probe(struct platform_device *pdev)
 				     "Failed to init AICL recheck work\n");
 	chip->restart_aicl = device_is_compatible(chip->dev,
 						  "qcom,pm660-charger");
+
+	rc = devm_mutex_init(chip->dev, &chip->qc_lock);
+	if (rc)
+		return rc;
+	/* Added before the worker, so it runs once the worker is cancelled */
+	rc = devm_add_action_or_reset(chip->dev, smb_qc_release, chip);
+	if (rc)
+		return rc;
+	rc = devm_delayed_work_autocancel(chip->dev, &chip->qc_work,
+					  smb_qc_work);
+	if (rc)
+		return dev_err_probe(chip->dev, rc,
+				     "Failed to init Quick Charge work\n");
+	if (qc_mode_param >= QC_MODE_OFF && qc_mode_param <= QC_MODE_9V)
+		chip->qc_mode = qc_mode_param;
+	else
+		dev_warn(chip->dev, "qc_mode %d unknown, Quick Charge off\n",
+			 qc_mode_param);
+	rc = smb_qc_configure(chip);
+	if (rc < 0)
+		return dev_err_probe(chip->dev, rc,
+				     "Couldn't configure Quick Charge\n");
 
 	supply_config.drv_data = chip;
 	supply_config.fwnode = dev_fwnode(&pdev->dev);
@@ -1308,6 +1778,7 @@ static int smb_probe(struct platform_device *pdev)
 				     "Failed to get battery info\n");
 	if (chip->batt_info->constant_charge_current_max_ua == -EINVAL)
 		chip->batt_info->constant_charge_current_max_ua = DCP_CURRENT_UA;
+	chip->qc_5v_icl_ua = chip->batt_info->constant_charge_current_max_ua;
 
 	rc = devm_delayed_work_autocancel(chip->dev, &chip->status_change_work,
 					  smb_status_change_work);
@@ -1404,13 +1875,29 @@ skip_float_voltage:
 	 * Initialise charger state. Like on plug-in, give the charger time to
 	 * start drawing current: AICL only ramps up while the input is
 	 * limited, so a rerun before that would settle at the idle load.
+	 * BC1.2 ran before probe, without the Quick Charge check: rerun it.
 	 */
+	if (chip->qc_mode != QC_MODE_OFF && smb_usbin_present(chip))
+		regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
+				   APSD_RERUN_BIT, APSD_RERUN_BIT);
 	schedule_delayed_work(&chip->status_change_work,
 			      msecs_to_jiffies(1500));
 	queue_delayed_work(system_percpu_wq, &chip->aicl_recheck_work,
 			   msecs_to_jiffies(AICL_RECHECK_PERIOD_MS));
 
 	return 0;
+}
+
+/* Leave the adapter at 5 V across a reboot */
+static void smb_shutdown(struct platform_device *pdev)
+{
+	struct smb_chip *chip = platform_get_drvdata(pdev);
+
+	if (!chip)
+		return;
+
+	cancel_delayed_work_sync(&chip->qc_work);
+	smb_qc_stop(chip, "shutdown");
 }
 
 static const struct of_device_id smb_match_id_table[] = {
@@ -1422,9 +1909,11 @@ MODULE_DEVICE_TABLE(of, smb_match_id_table);
 
 static struct platform_driver qcom_spmi_smb = {
 	.probe = smb_probe,
+	.shutdown = smb_shutdown,
 	.driver = {
 		.name = "qcom-smbx-charger",
 		.of_match_table = smb_match_id_table,
+		.dev_groups = smb_groups,
 		},
 };
 
