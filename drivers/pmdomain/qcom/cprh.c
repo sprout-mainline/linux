@@ -167,6 +167,8 @@ struct cprh_vadj {
  * @num_vadj:           Number of entries in @oloop_vadj and @cloop_vadj
  * @bin_vadj:           Speed bin specific exceptions to the adjustments
  * @num_bin_vadj:       Number of entries in @bin_vadj
+ * @fuse_fmax_hz:       Frequency each fuse corner was fused for, in Hz
+ *                      (optional, @num_fuse_corners entries)
  */
 struct cpr_thread_desc {
 	u8		controller_id;
@@ -186,6 +188,7 @@ struct cpr_thread_desc {
 	unsigned int	num_vadj;
 	const struct cprh_vadj *bin_vadj;
 	unsigned int	num_bin_vadj;
+	const u64	*fuse_fmax_hz;
 };
 
 /*
@@ -777,6 +780,22 @@ static int cprh_corner_init(struct cpr_thread *thread)
 	if (thread->num_corners < 2) {
 		dev_err(drv->dev, "need at least 2 OPPs to use CPR\n");
 		return -EINVAL;
+	}
+
+	/*
+	 * The fused voltage and quotient of a fuse corner are for the top
+	 * frequency it was fused for. A speed bin whose highest OPP in a
+	 * fuse corner is lower than that (SDM636 bin 3: 1804.8 MHz in the
+	 * Gold fuse corner fused for 2150.4 MHz) must interpolate towards
+	 * that frequency, as the downstream driver does, rather than run
+	 * that OPP at the full fused voltage.
+	 */
+	if (tdesc->fuse_fmax_hz) {
+		for (i = 0; i < tdesc->num_fuse_corners; i++) {
+			fuse = &thread->fuse_corners[i];
+			fuse->max_freq = max(fuse->max_freq,
+					     tdesc->fuse_fmax_hz[i]);
+		}
 	}
 
 	ret = cprh_fuse_corner_quots(thread, quot_low, quot_high);
@@ -1555,6 +1574,9 @@ static const struct cpr_desc sdm630_cpr_desc = {
 static const struct cpr_thread_desc sdm660_thread_gold = {
 	.controller_id = 0,
 	.hw_tid = 0,
+	.fuse_fmax_hz = (const u64[]){
+		1113600000, 1401600000, 1747200000, 2150400000, 2208000000,
+	},
 	.ro_scaling_factor = sdm630_gold_scaling_factor,
 	.ro_scaling_factor_common = true,
 	.sensor_range_start = 0,
@@ -1636,6 +1658,9 @@ static const struct cpr_thread_desc sdm660_thread_gold = {
 static const struct cpr_thread_desc sdm660_thread_silver = {
 	.controller_id = 1,
 	.hw_tid = 0,
+	.fuse_fmax_hz = (const u64[]){
+		633600000, 902400000, 1113600000, 1401600000, 1843200000,
+	},
 	.ro_scaling_factor = sdm630_silver_scaling_factor,
 	.ro_scaling_factor_common = true,
 	.sensor_range_start = 0,
