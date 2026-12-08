@@ -3177,7 +3177,7 @@
 			trips {
 				cpu0_alert0: trip-point0 {
 					temperature = <70000>;
-					hysteresis = <1000>;
+					hysteresis = <2000>;
 					type = "passive";
 				};
 
@@ -3207,7 +3207,7 @@
 			trips {
 				cpu1_alert0: trip-point0 {
 					temperature = <70000>;
-					hysteresis = <1000>;
+					hysteresis = <2000>;
 					type = "passive";
 				};
 
@@ -3237,7 +3237,7 @@
 			trips {
 				cpu2_alert0: trip-point0 {
 					temperature = <70000>;
-					hysteresis = <1000>;
+					hysteresis = <2000>;
 					type = "passive";
 				};
 
@@ -3267,7 +3267,7 @@
 			trips {
 				cpu3_alert0: trip-point0 {
 					temperature = <70000>;
-					hysteresis = <1000>;
+					hysteresis = <2000>;
 					type = "passive";
 				};
 
@@ -3303,7 +3303,7 @@
 			trips {
 				pwr_cluster_alert0: trip-point0 {
 					temperature = <70000>;
-					hysteresis = <1000>;
+					hysteresis = <2000>;
 					type = "passive";
 				};
 
