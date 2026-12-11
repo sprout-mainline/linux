@@ -18,6 +18,7 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/input/gpio-keys.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+#include <dt-bindings/usb/pd.h>
 
 / {
 	model = "Lenovo S5 Pro";
@@ -187,6 +188,39 @@
 
 &pm660_rradc {
 	status = "okay";
+};
+
+&pm660_typec {
+	/* L7B is already used by qusb2phy0 as vdda-phy-dpdm-supply */
+	vdd-pdphy-supply = <&vreg_l7b_3p125>;
+
+	status = "okay";
+
+	connector {
+		compatible = "usb-c-connector";
+		label = "USB-C";
+
+		/*
+		 * Sink only: there is no VBUS output (no vbus-supply), the
+		 * phone never powers the port. The data role can be swapped
+		 * over USB PD, e.g. by a USB-C adapter with a charger socket
+		 * that wants the phone as USB host.
+		 */
+		power-role = "sink";
+		data-role = "dual";
+		self-powered;
+
+		sink-pdos = <PDO_FIXED(5000, 3000,
+				       PDO_FIXED_USB_COMM |
+				       PDO_FIXED_DATA_SWAP)>;
+		op-sink-microwatt = <2500000>;
+
+		port {
+			pm660_typec_hs_in: endpoint {
+				remote-endpoint = <&usb_dwc3_hs_out>;
+			};
+		};
+	};
 };
 
 &pm660l_gpios {
@@ -539,7 +573,15 @@
 	maximum-speed = "high-speed";
 	phys = <&qusb2phy0>;
 	phy-names = "usb2-phy";
-	dr_mode = "peripheral";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+
+	port {
+		usb_dwc3_hs_out: endpoint {
+			remote-endpoint = <&pm660_typec_hs_in>;
+		};
+	};
 };
 
 &wifi {
