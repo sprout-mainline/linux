@@ -569,8 +569,16 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 
 	if (stat & CDP_CHARGER_BIT)
 		*val = POWER_SUPPLY_USB_TYPE_CDP;
-	else if (stat & (DCP_CHARGER_BIT | OCP_CHARGER_BIT | FLOAT_CHARGER_BIT))
+	else if (stat & (DCP_CHARGER_BIT | OCP_CHARGER_BIT))
 		*val = POWER_SUPPLY_USB_TYPE_DCP;
+	else if (stat & FLOAT_CHARGER_BIT)
+		/*
+		 * Floating data lines: a charger without a BC1.2 signature,
+		 * or a USB-C adapter that passes the data lines to a device
+		 * plugged into it. The type is not known, and it is no Quick
+		 * Charge adapter.
+		 */
+		*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	else /* SDP_CHARGER_BIT (or others) */
 		*val = POWER_SUPPLY_USB_TYPE_SDP;
 
@@ -1193,6 +1201,7 @@ static void smb_status_change_work(struct work_struct *work)
 		current_ua = CDP_CURRENT_UA;
 		break;
 	case POWER_SUPPLY_USB_TYPE_DCP:
+	case POWER_SUPPLY_USB_TYPE_UNKNOWN:	/* float, see above */
 		current_ua = chip->batt_info->constant_charge_current_max_ua;
 		break;
 	case POWER_SUPPLY_USB_TYPE_SDP:
