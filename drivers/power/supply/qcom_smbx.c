@@ -1496,8 +1496,8 @@ static const struct power_supply_desc smb_psy_desc = {
 static const struct smb_init_register smb_init_seq[] = {
 	{ .addr = AICL_RERUN_TIME_CFG, .mask = AICL_RERUN_TIME_MASK, .val = 0 },
 	/*
-	 * By default configure us as an upstream facing port
-	 * FIXME: This will be handled by the type-c driver
+	 * By default configure us as an upstream facing port.
+	 * Skipped when the Type-C port driver handles it, see smb_init_hw().
 	 */
 	{ .addr = TYPE_C_INTRPT_ENB_SOFTWARE_CTRL,
 	  .mask = TYPEC_POWER_ROLE_CMD_MASK | VCONN_EN_SRC_BIT |
@@ -1603,11 +1603,29 @@ static const struct smb_init_register smb_init_seq[] = {
 	  .val = JEITA_EN_HARDLIMIT_BIT | JEITA_EN_COLD_SL_CCC_BIT },
 };
 
+/*
+ * The Type-C port driver (qcom_pmic_tcpm) owns the power role and VCONN
+ * controls when the PMIC's Type-C port is enabled in the device tree.
+ */
+static bool smb_typec_port_enabled(struct smb_chip *chip)
+{
+	for_each_available_child_of_node_scoped(chip->dev->parent->of_node, np)
+		if (of_device_is_compatible(np, "qcom,pm660-typec") ||
+		    of_device_is_compatible(np, "qcom,pmi8998-typec"))
+			return true;
+
+	return false;
+}
+
 static int smb_init_hw(struct smb_chip *chip)
 {
+	bool typec_port = smb_typec_port_enabled(chip);
 	int rc, i;
 
 	for (i = 0; i < ARRAY_SIZE(smb_init_seq); i++) {
+		if (typec_port &&
+		    smb_init_seq[i].addr == TYPE_C_INTRPT_ENB_SOFTWARE_CTRL)
+			continue;
 		dev_dbg(chip->dev, "%d: Writing 0x%02x to 0x%02x\n", i,
 			smb_init_seq[i].val, smb_init_seq[i].addr);
 		rc = regmap_update_bits(chip->regmap,
