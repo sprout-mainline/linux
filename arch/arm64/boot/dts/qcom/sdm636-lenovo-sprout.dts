@@ -103,14 +103,14 @@
 
 	/*
 	 * PM660L LCDB, the panel's positive and negative bias. Linux has no
-	 * driver for it yet; the bootloader turns it on at +/-5.8 V for the
+	 * driver for it yet; the bootloader turns it on at +/-5.4 V for the
 	 * splash screen and leaves it on.
 	 */
 	lcdb: lcdb-regulator {
 		compatible = "regulator-fixed";
 		regulator-name = "lcdb";
-		regulator-min-microvolt = <5800000>;
-		regulator-max-microvolt = <5800000>;
+		regulator-min-microvolt = <5400000>;
+		regulator-max-microvolt = <5400000>;
 
 		regulator-always-on;
 		regulator-boot-on;
