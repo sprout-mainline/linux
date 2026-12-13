@@ -102,15 +102,14 @@
 	};
 
 	/*
-	 * PM660L LCDB, the panel's positive and negative bias. Linux has no
-	 * driver for it yet; the bootloader turns it on at +/-5.4 V for the
-	 * splash screen and leaves it on.
+	 * PM660L LCDB (panel bias), left on by the bootloader. 5.8 V as in
+	 * stock Android: "ldo_voltage=5800mV ncp_voltage=5800mV".
 	 */
 	lcdb: lcdb-regulator {
 		compatible = "regulator-fixed";
 		regulator-name = "lcdb";
-		regulator-min-microvolt = <5400000>;
-		regulator-max-microvolt = <5400000>;
+		regulator-min-microvolt = <5800000>;
+		regulator-max-microvolt = <5800000>;
 
 		regulator-always-on;
 		regulator-boot-on;
@@ -194,7 +193,7 @@
 	status = "okay";
 
 	panel@0 {
-		compatible = "lenovo,sprout-tianma-nt36672a", "novatek,nt36672a";
+		compatible = "tianma,tl062fvmc32-01", "novatek,nt36672a";
 		reg = <0>;
 
 		reset-gpios = <&tlmm 53 GPIO_ACTIVE_LOW>;
