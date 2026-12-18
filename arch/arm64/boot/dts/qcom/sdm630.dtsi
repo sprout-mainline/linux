@@ -2472,6 +2472,11 @@
 			};
 		};
 
+		power-manager@17812000 {
+			compatible = "qcom,sdm660-gold-saw2-v4.1-l2", "qcom,saw2";
+			reg = <0x17812000 0x1000>;
+		};
+
 		watchdog@17817000 {
 			compatible = "qcom,apss-wdt-sdm660", "qcom,kpss-wdt";
 			reg = <0x17817000 0x1000>;
@@ -2491,6 +2496,11 @@
 			reg = <0x17911000 0x1000>;
 
 			#mbox-cells = <1>;
+		};
+
+		power-manager@17912000 {
+			compatible = "qcom,sdm660-silver-saw2-v4.1-l2", "qcom,saw2";
+			reg = <0x17912000 0x1000>;
 		};
 
 		timer@17920000 {
